@@ -10,7 +10,6 @@ ro.surface_flinger.use_color_management=false
 ro.surface_flinger.has_HDR_display=false
 ro.surface_flinger.supports_background_blur=0
 debug.sf.enable_gl_backpressure=0
-debug.sf.disable_backpressure=1
 debug.sf.luma_sampling=0
 debug.sf.early_phase_offset_ns=10000000
 debug.sf.early_gl_phase_offset_ns=9000000

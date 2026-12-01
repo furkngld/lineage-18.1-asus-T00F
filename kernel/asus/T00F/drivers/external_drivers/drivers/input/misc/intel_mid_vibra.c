@@ -227,15 +227,15 @@ static void vibra_drv2605_enable(struct vibra_info *info)
 
 static void vibra_disable(struct vibra_info *info)
 {
+	bool was_enabled;
 
 	//pr_debug("%s: Disable", __func__);
 	mutex_lock(&info->lock);
+	was_enabled = info->enabled;
 
 #if GPIO_PWM_VIB
 	gpio_set_value_cansleep(info->gpio_en, 0);
 	//info->enabled = false;
-	pm_runtime_put(info->dev);
-
 #endif
         if(Read_HW_ID() == PCB_ER2 || Read_HW_ID() == PCB_PR || Read_HW_ID() == PCB_PR2 || Read_HW_ID() == PCB_MP_RF){
               vibra_drvic_enable(0);
@@ -243,6 +243,8 @@ static void vibra_disable(struct vibra_info *info)
 
 	info->enabled = false;
         info->pwm_configure(info,false);
+	if (was_enabled)
+		pm_runtime_put(info->dev);
 
 	mutex_unlock(&info->lock);
 }
@@ -251,8 +253,9 @@ static void vibra_drv8601_enable(struct vibra_info *info)
 {
         //pr_debug("%s: Enable", __func__);
 	mutex_lock(&info->lock);
+	if (!info->enabled)
+		pm_runtime_get_sync(info->dev);
 #if GPIO_PWM_VIB
-	pm_runtime_get_sync(info->dev);
 	gpio_set_value_cansleep(info->gpio_en, 1);
 	info->enabled = true;
 #endif
@@ -602,7 +605,7 @@ static int intel_mid_vibra_probe(struct pci_dev *pci,
 
 	pci_set_drvdata(pci, info);
 	pm_runtime_allow(&pci->dev);
-	pm_runtime_put_noidle(&pci->dev);
+	pm_runtime_put_sync(&pci->dev);
 
         ret = intel_scu_ipc_iowrite8(PWM0CLKDIV1, 0x00);
 

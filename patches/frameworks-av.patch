@@ -53,10 +53,19 @@ index 3eef1e3939..19d1a703d2 100644
          for (int i = 0; i < mCoreCount; ++i) {
              sp<ConverterThread> thread(new ConverterThread(mQueue));
 diff --git a/media/codec2/vndk/C2AllocatorIon.cpp b/media/codec2/vndk/C2AllocatorIon.cpp
-index 9410ce93fc..baac1d77cf 100644
+index 9410ce93fc..448c43c7c9 100644
 --- a/media/codec2/vndk/C2AllocatorIon.cpp
 +++ b/media/codec2/vndk/C2AllocatorIon.cpp
-@@ -26,6 +26,7 @@
+@@ -20,12 +20,15 @@
+ 
+ #include <list>
+ 
++#include <errno.h>
+ #include <ion/ion.h>
++#include <cutils/ashmem.h>
+ #include <sys/mman.h>
+-#include <unistd.h> // getpagesize, size_t, close, dup
++#include <unistd.h> // getpagesize, size_t, close, dup, access
  
  #include <C2AllocatorIon.h>
  #include <C2Buffer.h>
@@ -64,7 +73,63 @@ index 9410ce93fc..baac1d77cf 100644
  #include <C2Debug.h>
  #include <C2ErrnoUtils.h>
  #include <C2HandleIonInternal.h>
-@@ -480,7 +481,7 @@ C2AllocatorIon::~C2AllocatorIon() {
+@@ -369,6 +372,9 @@ protected:
+ 
+ C2AllocationIon::Impl *C2AllocationIon::Impl::Import(int ionFd, size_t capacity, int bufferFd,
+         C2Allocator::id_t id) {
++    if (ionFd < 0) {
++        return new ImplV2(-1, capacity, bufferFd, id, bufferFd >= 0 ? 0 : EBADF);
++    }
+     int ret = 0;
+     if (ion_is_legacy(ionFd)) {
+         ion_user_handle_t buffer = -1;
+@@ -386,6 +392,15 @@ C2AllocationIon::Impl *C2AllocationIon::Impl::Alloc(int ionFd, size_t size, size
+     size_t alignedSize = align == 0 ? size : (size + align - 1) & ~(align - 1);
+     int ret;
+ 
++    if (ionFd < 0) {
++        size_t pageSize = ::getpagesize();
++        size_t ashmemAlign = (align < pageSize) ? pageSize : align;
++        alignedSize = (size + ashmemAlign - 1) & ~(ashmemAlign - 1);
++        bufferFd = ashmem_create_region("C2Ashmem", alignedSize);
++        ret = (bufferFd >= 0) ? 0 : (errno ? errno : ENOMEM);
++        return new ImplV2(-1, alignedSize, bufferFd, id, ret);
++    }
++
+     if (ion_is_legacy(ionFd)) {
+         ret = ion_alloc(ionFd, alignedSize, align, heapMask, flags, &buffer);
+         ALOGV("ion_alloc(ionFd = %d, size = %zu, align = %zu, prot = %d, flags = %d) "
+@@ -459,9 +474,18 @@ C2AllocatorIon::C2AllocatorIon(id_t id)
+     : mInit(C2_OK),
+       mIonFd(ion_open()) {
+     if (mIonFd < 0) {
+-        switch (errno) {
+-        case ENOENT:    mInit = C2_OMITTED; break;
+-        default:        mInit = c2_map_errno<EACCES>(errno); break;
++        if (errno == ENOENT && access("/dev/ashmem", R_OK | W_OK) == 0) {
++            ALOGI("No /dev/ion; falling back to /dev/ashmem for linear Codec2 buffers");
++            C2MemoryUsage minUsage = { 0, 0 };
++            C2MemoryUsage maxUsage = { C2MemoryUsage::CPU_READ, C2MemoryUsage::CPU_WRITE };
++            Traits traits = { "android.allocator.ion", id, LINEAR, minUsage, maxUsage };
++            mTraits = std::make_shared<Traits>(traits);
++            mBlockSize = ::getpagesize();
++        } else {
++            switch (errno) {
++            case ENOENT:    mInit = C2_OMITTED; break;
++            default:        mInit = c2_map_errno<EACCES>(errno); break;
++            }
+         }
+     } else {
+         C2MemoryUsage minUsage = { 0, 0 };
+@@ -473,14 +497,14 @@ C2AllocatorIon::C2AllocatorIon(id_t id)
+ }
+ 
+ C2AllocatorIon::~C2AllocatorIon() {
+-    if (mInit == C2_OK) {
++    if (mInit == C2_OK && mIonFd >= 0) {
+         ion_close(mIonFd);
+     }
+ }
  
  C2Allocator::id_t C2AllocatorIon::getId() const {
      std::lock_guard<std::mutex> lock(mUsageMapperLock);
@@ -73,7 +138,7 @@ index 9410ce93fc..baac1d77cf 100644
  }
  
  C2String C2AllocatorIon::getName() const {
-@@ -499,8 +500,10 @@ void C2AllocatorIon::setUsageMapper(
+@@ -499,8 +523,10 @@ void C2AllocatorIon::setUsageMapper(
      mUsageMapperCache.clear();
      mUsageMapperLru.clear();
      mUsageMapper = mapper;
@@ -85,6 +150,24 @@ index 9410ce93fc..baac1d77cf 100644
          C2MemoryUsage(minUsage), C2MemoryUsage(maxUsage)
      };
      mTraits = std::make_shared<Traits>(traits);
+@@ -571,7 +597,7 @@ c2_status_t C2AllocatorIon::newLinearAllocation(
+     }
+ 
+     std::shared_ptr<C2AllocationIon> alloc
+-        = std::make_shared<C2AllocationIon>(dup(mIonFd), capacity, align, heapMask, flags, getId());
++        = std::make_shared<C2AllocationIon>(mIonFd >= 0 ? dup(mIonFd) : -1, capacity, align, heapMask, flags, getId());
+     ret = alloc->status();
+     if (ret == C2_OK) {
+         *allocation = alloc;
+@@ -593,7 +619,7 @@ c2_status_t C2AllocatorIon::priorLinearAllocation(
+     // TODO: get capacity and validate it
+     const C2HandleIon *h = static_cast<const C2HandleIon*>(handle);
+     std::shared_ptr<C2AllocationIon> alloc
+-        = std::make_shared<C2AllocationIon>(dup(mIonFd), h->size(), h->bufferFd(), getId());
++        = std::make_shared<C2AllocationIon>(mIonFd >= 0 ? dup(mIonFd) : -1, h->size(), h->bufferFd(), getId());
+     c2_status_t ret = alloc->status();
+     if (ret == C2_OK) {
+         *allocation = alloc;
 diff --git a/media/codec2/vndk/C2Store.cpp b/media/codec2/vndk/C2Store.cpp
 index d16527ee6f..bb836b5995 100644
 --- a/media/codec2/vndk/C2Store.cpp
@@ -158,7 +241,7 @@ index 0f2ff1730f..ea31b7fb01 100644
  }
  
 diff --git a/media/libstagefright/omx/OMXNodeInstance.cpp b/media/libstagefright/omx/OMXNodeInstance.cpp
-index d996e1a085..7e32cff136 100644
+index d996e1a085..8d21a07c78 100644
 --- a/media/libstagefright/omx/OMXNodeInstance.cpp
 +++ b/media/libstagefright/omx/OMXNodeInstance.cpp
 @@ -730,6 +730,31 @@ status_t OMXNodeInstance::setParameter(
@@ -193,6 +276,21 @@ index d996e1a085..7e32cff136 100644
      OMX_ERRORTYPE err = OMX_SetParameter(
              mHandle, index, const_cast<void *>(params));
      CLOG_IF_ERROR(setParameter, err, "%s(%#x)", asString(extIndex), index);
+@@ -1934,7 +1959,13 @@ status_t OMXNodeInstance::storeFenceInMeta_l(
+     } else if (fenceFd >= 0) {
+         CLOG_BUFFER(storeFenceInMeta, "waiting for fence %d", fenceFd);
+         sp<Fence> fence = new Fence(fenceFd);
+-        return fence->wait(IOMX::kFenceTimeoutMs);
++        status_t waitRes = fence->wait(IOMX::kFenceTimeoutMs);
++        if (waitRes == -ETIME || waitRes == TIMED_OUT) {
++            ALOGW("storeFenceInMeta: fence %d timed out on port %u; continuing",
++                  fenceFd, portIndex);
++            return OK;
++        }
++        return waitRes;
+     }
+     return OK;
+ }
 diff --git a/services/audioflinger/AudioFlinger.cpp b/services/audioflinger/AudioFlinger.cpp
 index 764fdc33c0..430f2ff4a4 100644
 --- a/services/audioflinger/AudioFlinger.cpp

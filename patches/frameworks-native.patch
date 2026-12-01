@@ -171,6 +171,32 @@ index 383486b6b..14423cd62 100644
      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_MIRRORED_REPEAT);
+diff --git a/libs/ui/GraphicBufferAllocator.cpp b/libs/ui/GraphicBufferAllocator.cpp
+index 943d13ec6..fd7c36fc1 100644
+--- a/libs/ui/GraphicBufferAllocator.cpp
++++ b/libs/ui/GraphicBufferAllocator.cpp
+@@ -26,6 +26,7 @@
+ #include <grallocusage/GrallocUsageConversion.h>
+ 
+ #include <android-base/stringprintf.h>
++#include <cutils/properties.h>
+ #include <log/log.h>
+ #include <utils/Singleton.h>
+ #include <utils/Trace.h>
+@@ -48,6 +49,13 @@ KeyedVector<buffer_handle_t,
+     GraphicBufferAllocator::alloc_rec_t> GraphicBufferAllocator::sAllocList;
+ 
+ GraphicBufferAllocator::GraphicBufferAllocator() : mMapper(GraphicBufferMapper::getInstance()) {
++    if (property_get_int32("ro.hardware.gralloc.mapper_version", 0) == 2) {
++        mAllocator = std::make_unique<const Gralloc2Allocator>(
++                reinterpret_cast<const Gralloc2Mapper&>(mMapper.getGrallocMapper()));
++        if (mAllocator->isLoaded()) {
++            return;
++        }
++    }
+     mAllocator = std::make_unique<const Gralloc4Allocator>(
+             reinterpret_cast<const Gralloc4Mapper&>(mMapper.getGrallocMapper()));
+     if (mAllocator->isLoaded()) {
 diff --git a/libs/ui/GraphicBufferMapper.cpp b/libs/ui/GraphicBufferMapper.cpp
 index d20bd7a89..b09563b64 100644
 --- a/libs/ui/GraphicBufferMapper.cpp

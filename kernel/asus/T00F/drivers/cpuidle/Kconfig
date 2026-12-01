@@ -28,6 +28,15 @@ config CPU_IDLE_GOV_MENU
 	depends on CPU_IDLE && NO_HZ
 	default y
 
+config CPU_IDLE_GOV_TEO
+	bool "Timer events oriented (TEO) governor"
+	depends on CPU_IDLE && NO_HZ
+	default y
+	help
+	  This governor implements a simplified idle state selection method
+	  focused on timer events and does not do any interactivity boosting.
+	  Backported from Linux 5.x for improved Intel C-state/S0ix efficiency.
+
 config ARCH_NEEDS_CPU_IDLE_COUPLED
 	def_bool n
 

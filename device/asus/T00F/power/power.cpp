@@ -323,6 +323,8 @@ static void power_hint( __attribute__((unused)) struct power_module *module,
                                                 : PROFILE_BALANCED;
         pthread_mutex_lock(&profile_lock);
         set_power_profile(profile);
+        if (interactive)
+            pulse_touchboost(false);
         pthread_mutex_unlock(&profile_lock);
         break;
     }

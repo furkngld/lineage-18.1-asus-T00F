@@ -1077,7 +1077,7 @@ static void change_ug31xx_kobj(void)
         {
           wake_unlock(&ug31->shell_algorithm_wake_lock);
         }
-        wake_lock_timeout(&ug31->shell_algorithm_wake_lock, UG31XX_WAKE_LOCK_TIMEOUT*HZ);
+        wake_lock_timeout(&ug31->shell_algorithm_wake_lock, msecs_to_jiffies(200));
         
         #endif  ///< end of UG31XX_USER_SPACE_ALGORITHM
 
@@ -1959,7 +1959,7 @@ static void batt_power_update_work_func(struct work_struct *work)
 	{
 		wake_unlock(&ug31_dev->batt_wake_lock);
 	}
-	wake_lock_timeout(&ug31->batt_wake_lock, UG31XX_WAKE_LOCK_TIMEOUT*HZ);
+	wake_lock_timeout(&ug31->batt_wake_lock, msecs_to_jiffies(200));
 	power_supply_changed(&ug31xx_supply[PWR_SUPPLY_BATTERY]);
   
 	#endif  ///< end of UG31XX_REGISTER_POWERSUPPLY
@@ -2039,7 +2039,7 @@ static void batt_info_update_work_func(struct work_struct *work)
 	{
 		wake_unlock(&ug31_dev->batt_wake_lock);
 	}
-	wake_lock_timeout(&ug31_dev->batt_wake_lock, UG31XX_WAKE_LOCK_TIMEOUT*HZ);
+	wake_lock_timeout(&ug31_dev->batt_wake_lock, msecs_to_jiffies(200));
 
 	curr_charger_full_status = is_charging_full();
 
