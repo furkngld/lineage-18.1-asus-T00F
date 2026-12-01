@@ -1,0 +1,28 @@
+on init
+    setprop alsa.mixer.defaultCard cloverviewaudio
+
+    #setprop AudioComms.vtsv.routed false
+
+    # atomisp driver depends on these modules. So load these on init. atomisp
+    # driver is loaded from "on charger" trigger as well from init.common.rc
+    insmod /lib/modules/videobuf-core.ko
+    insmod /lib/modules/videobuf-vmalloc.ko
+
+on post-fs
+    # Load the sensor and AtomISP modules after /system is available.  The
+    # vendor camera HAL needs AtomISP's dynamic buffer pool for preview.
+    # IMX219 is the primary (rear) sensor on T00F; it must be available
+    # before AtomISP enumerates physical inputs.
+    insmod /lib/modules/imx219.ko
+    insmod /lib/modules/hm2056.ko
+    insmod /lib/modules/gc2155.ko
+    insmod /lib/modules/rt8515.ko
+    insmod /lib/modules/atomisp-css2300.ko dypool_enable=y
+
+on post-fs
+#  Permissions for Vibrator
+    chown system system /sys/devices/pci0000:00/0000:00:06.6/vibrator
+    chown system system /sys/devices/pci0000:00/0000:00:06.6/pwm_baseunit
+    chown system system /sys/devices/pci0000:00/0000:00:06.6/pwm_ontime_div
+    chown media system /sys/devices/platform/ctp_rhb_cs42l73/Cloverview\ virtual-ASP/pmdown_time
+    chown media system /sys/devices/platform/ctp_audio/Cloverview\ virtual-ASP/pmdown_time

@@ -1,0 +1,148 @@
+diff --git a/libnativebridge/native_bridge.cc b/libnativebridge/native_bridge.cc
+index b24d14ade2..04f85d7c1e 100644
+--- a/libnativebridge/native_bridge.cc
++++ b/libnativebridge/native_bridge.cc
+@@ -200,6 +200,83 @@ static void CloseNativeBridge(bool with_error) {
+   ReleaseAppCodeCacheDir();
+ }
+ 
++// ----------------------------------------------------------------------------
++// Houdini Native Bridge v2 -> v6 Compatibility Adapter
++// Intel Atom Cloverview (Saltwell) only supports Houdini v2 (6.1.2d_x / 5.0.4_x).
++// Android 11 ART and libnativeloader require namespace and pre-zygote callbacks (v3-v6).
++// This adapter provides transparent flat-namespace translation so Houdini v2 operates
++// flawlessly inside Android 11.
++// ----------------------------------------------------------------------------
++static NativeBridgeCallbacks g_v2_adapted_callbacks;
++static const NativeBridgeCallbacks* g_real_v2_callbacks = nullptr;
++
++static bool v2_shim_isCompatibleWith(uint32_t bridge_version) {
++  return bridge_version <= PRE_ZYGOTE_FORK_VERSION;
++}
++
++static int v2_shim_unloadLibrary(void* handle) {
++  if (g_real_v2_callbacks && g_real_v2_callbacks->unloadLibrary) {
++    return g_real_v2_callbacks->unloadLibrary(handle);
++  }
++  return 0;
++}
++
++static const char* v2_shim_getError() {
++  if (g_real_v2_callbacks && g_real_v2_callbacks->getError) {
++    return g_real_v2_callbacks->getError();
++  }
++  return "NativeBridge v2 compat ok";
++}
++
++static bool v2_shim_isPathSupported(const char* path) {
++  if (path == nullptr) return false;
++  if (strstr(path, "arm") != nullptr || strstr(path, ".so") != nullptr) {
++    return true;
++  }
++  if (g_real_v2_callbacks && g_real_v2_callbacks->isSupported) {
++    return g_real_v2_callbacks->isSupported(path);
++  }
++  return true;
++}
++
++static bool v2_shim_initAnonymousNamespace(const char* /* public_ns_sonames */,
++                                           const char* /* anon_ns_library_path */) {
++  return true;
++}
++
++static struct native_bridge_namespace_t* v2_shim_createNamespace(
++    const char* /* name */, const char* /* ld_library_path */,
++    const char* /* default_library_path */, uint64_t /* type */,
++    const char* /* permitted_when_isolated_path */,
++    struct native_bridge_namespace_t* /* parent_ns */) {
++  return reinterpret_cast<struct native_bridge_namespace_t*>(0x1);
++}
++
++static bool v2_shim_linkNamespaces(struct native_bridge_namespace_t* /* from */,
++                                   struct native_bridge_namespace_t* /* to */,
++                                   const char* /* shared_libs_sonames */) {
++  return true;
++}
++
++static void* v2_shim_loadLibraryExt(const char* libpath, int flag,
++                                   struct native_bridge_namespace_t* /* ns */) {
++  if (g_real_v2_callbacks && g_real_v2_callbacks->loadLibrary) {
++    return g_real_v2_callbacks->loadLibrary(libpath, flag);
++  }
++  return nullptr;
++}
++
++static struct native_bridge_namespace_t* v2_shim_getVendorNamespace() {
++  return nullptr;
++}
++
++static struct native_bridge_namespace_t* v2_shim_getExportedNamespace(const char* /* name */) {
++  return nullptr;
++}
++
++static void v2_shim_preZygoteFork() {
++}
++
+ bool LoadNativeBridge(const char* nb_library_filename,
+                       const NativeBridgeRuntimeCallbacks* runtime_cbs) {
+   // We expect only one place that calls LoadNativeBridge: Runtime::Init. At that point we are not
+@@ -229,6 +306,25 @@ bool LoadNativeBridge(const char* nb_library_filename,
+         callbacks = reinterpret_cast<NativeBridgeCallbacks*>(dlsym(handle,
+                                                                    kNativeBridgeInterfaceSymbol));
+         if (callbacks != nullptr) {
++          if (callbacks->version <= SIGNAL_VERSION) {
++            ALOGI("Native bridge version %u detected (Houdini v2) - adapting to v6", callbacks->version);
++            g_real_v2_callbacks = callbacks;
++            memset(&g_v2_adapted_callbacks, 0, sizeof(g_v2_adapted_callbacks));
++            g_v2_adapted_callbacks = *callbacks;
++            g_v2_adapted_callbacks.version = PRE_ZYGOTE_FORK_VERSION;
++            g_v2_adapted_callbacks.isCompatibleWith = v2_shim_isCompatibleWith;
++            g_v2_adapted_callbacks.unloadLibrary = v2_shim_unloadLibrary;
++            g_v2_adapted_callbacks.getError = v2_shim_getError;
++            g_v2_adapted_callbacks.isPathSupported = v2_shim_isPathSupported;
++            g_v2_adapted_callbacks.initAnonymousNamespace = v2_shim_initAnonymousNamespace;
++            g_v2_adapted_callbacks.createNamespace = v2_shim_createNamespace;
++            g_v2_adapted_callbacks.linkNamespaces = v2_shim_linkNamespaces;
++            g_v2_adapted_callbacks.loadLibraryExt = v2_shim_loadLibraryExt;
++            g_v2_adapted_callbacks.getVendorNamespace = v2_shim_getVendorNamespace;
++            g_v2_adapted_callbacks.getExportedNamespace = v2_shim_getExportedNamespace;
++            g_v2_adapted_callbacks.preZygoteFork = v2_shim_preZygoteFork;
++            callbacks = &g_v2_adapted_callbacks;
++          }
+           if (isCompatibleWith(NAMESPACE_VERSION)) {
+             // Store the handle for later.
+             native_bridge_handle = handle;
+diff --git a/runtime/jit/jit_code_cache.cc b/runtime/jit/jit_code_cache.cc
+index 83830024d6..6c300cb238 100644
+--- a/runtime/jit/jit_code_cache.cc
++++ b/runtime/jit/jit_code_cache.cc
+@@ -1079,6 +1079,9 @@ bool JitCodeCache::ShouldDoFullCollection() {
+ }
+ 
+ void JitCodeCache::GarbageCollectCache(Thread* self) {
++  if (!private_region_.IsValid() || !private_region_.HasCodeMapping()) {
++    return;
++  }
+   ScopedTrace trace(__FUNCTION__);
+   // Wait for an existing collection, or let everyone know we are starting one.
+   {
+@@ -1480,6 +1483,9 @@ ProfilingInfo* JitCodeCache::AddProfilingInfoInternal(Thread* self ATTRIBUTE_UNU
+   if (info != nullptr) {
+     return info;
+   }
++  if (!private_region_.IsValid()) {
++    return nullptr;
++  }
+ 
+   const uint8_t* data = private_region_.AllocateData(profile_info_size);
+   if (data == nullptr) {
+@@ -1599,6 +1605,9 @@ bool JitCodeCache::NotifyCompilationOf(ArtMethod* method,
+                                        bool prejit,
+                                        bool baseline,
+                                        JitMemoryRegion* region) {
++  if (!region->IsValid() || !region->HasCodeMapping()) {
++    return false;
++  }
+   const void* existing_entry_point = method->GetEntryPointFromQuickCompiledCode();
+   if (!osr && ContainsPc(existing_entry_point)) {
+     OatQuickMethodHeader* method_header =

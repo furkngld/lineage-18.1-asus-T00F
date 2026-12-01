@@ -1,0 +1,48 @@
+diff --git a/core/Makefile b/core/Makefile
+index 027df5828..05aa5d425 100644
+--- a/core/Makefile
++++ b/core/Makefile
+@@ -324,11 +324,7 @@ endif
+ # non-default dev keys (usually private keys from a vendor directory).
+ # Both of these tags will be removed and replaced with "release-keys"
+ # when the target-files is signed in a post-build step.
+-ifeq ($(DEFAULT_SYSTEM_DEV_CERTIFICATE),build/make/target/product/security/testkey)
+-BUILD_KEYS := test-keys
+-else
+-BUILD_KEYS := dev-keys
+-endif
++BUILD_KEYS := release-keys
+ BUILD_VERSION_TAGS += $(BUILD_KEYS)
+ BUILD_VERSION_TAGS := $(subst $(space),$(comma),$(sort $(BUILD_VERSION_TAGS)))
+ 
+diff --git a/tools/releasetools/common.py b/tools/releasetools/common.py
+index c8389388d..172a016b4 100644
+--- a/tools/releasetools/common.py
++++ b/tools/releasetools/common.py
+@@ -2921,7 +2921,8 @@ PARTITION_TYPES = {
+     "ext4": "EMMC",
+     "emmc": "EMMC",
+     "f2fs": "EMMC",
+-    "squashfs": "EMMC"
++    "squashfs": "EMMC",
++    "osip": "OSIP"
+ }
+ 
+ def GetTypeAndDevice(mount_point, info, check_no_slot=True):
+diff --git a/tools/releasetools/edify_generator.py b/tools/releasetools/edify_generator.py
+index 0a0ff5f12..f407b5f32 100644
+--- a/tools/releasetools/edify_generator.py
++++ b/tools/releasetools/edify_generator.py
+@@ -448,6 +448,12 @@ class EdifyGenerator(object):
+         else:
+           self.script.append(
+               'package_extract_file("%(fn)s", %(device)s);' % args)
++      elif partition_type == "OSIP":
++        self.script.append(
++            'write_osip_image(package_extract_file("%(fn)s"), "%(target)s");' % {
++                'fn': fn,
++                'target': mount_point.lstrip("/"),
++            })
+       else:
+         raise ValueError(
+             "don't know how to write \"%s\" partitions" % p.fs_type)

@@ -1,0 +1,32 @@
+diff --git a/bcmdhd/config/Android.mk b/bcmdhd/config/Android.mk
+index 8c3b13f..bbf7eff 100644
+--- a/bcmdhd/config/Android.mk
++++ b/bcmdhd/config/Android.mk
+@@ -21,10 +21,14 @@ WIFI_DRIVER_SOCKET_IFACE := wlan0
+ ifeq ($(strip $(WPA_SUPPLICANT_VERSION)),VER_0_8_X)
+   include external/wpa_supplicant_8/wpa_supplicant/wpa_supplicant_conf.mk
+ else
++ifeq ($(strip $(WPA_SUPPLICANT_VERSION)),VER_2_1_DEVEL)
++  include external/wpa_supplicant_8/wpa_supplicant/wpa_supplicant_conf.mk
++else
+ ifeq ($(strip $(WPA_SUPPLICANT_VERSION)),VER_0_6_X)
+   include external/wpa_supplicant_6/wpa_supplicant/wpa_supplicant_conf.mk
+ else
+   include external/wpa_supplicant/wpa_supplicant_conf.mk
+ endif
+ endif
++endif
+ #######################
+diff --git a/bcmdhd/wpa_supplicant_8_lib/Android.mk b/bcmdhd/wpa_supplicant_8_lib/Android.mk
+index 518f0ca..ceaad61 100644
+--- a/bcmdhd/wpa_supplicant_8_lib/Android.mk
++++ b/bcmdhd/wpa_supplicant_8_lib/Android.mk
+@@ -15,7 +15,7 @@
+ #
+ LOCAL_PATH := $(call my-dir)
+ 
+-ifeq ($(WPA_SUPPLICANT_VERSION),VER_0_8_X)
++ifneq (,$(filter $(WPA_SUPPLICANT_VERSION),VER_0_8_X VER_2_1_DEVEL))
+ 
+ ifneq ($(BOARD_WPA_SUPPLICANT_DRIVER),)
+   CONFIG_DRIVER_$(BOARD_WPA_SUPPLICANT_DRIVER) := y

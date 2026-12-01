@@ -1,0 +1,19 @@
+diff --git a/src/com/android/camera/SetActivitiesCameraReceiver.java b/src/com/android/camera/SetActivitiesCameraReceiver.java
+index c2db30511..359450105 100644
+--- a/src/com/android/camera/SetActivitiesCameraReceiver.java
++++ b/src/com/android/camera/SetActivitiesCameraReceiver.java
+@@ -49,12 +49,8 @@ public class SetActivitiesCameraReceiver extends BroadcastReceiver {
+ 
+         CameraHolder.setCamera2Mode(context, mCamera2enabled);
+ 
+-        // Disable camera-related activities if there is no camera.
+-        int component_state = (CHECK_BACK_CAMERA_ONLY
+-            ? hasBackCamera()
+-            : hasCamera())
+-            ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+-            : PackageManager.COMPONENT_ENABLED_STATE_DISABLED;
++        // Keep camera launcher activity enabled
++        int component_state = PackageManager.COMPONENT_ENABLED_STATE_ENABLED;
+ 
+         Log.i(TAG, "component state is " + component_state);
+         for (int i = 0; i < ACTIVITIES.length; i++) {

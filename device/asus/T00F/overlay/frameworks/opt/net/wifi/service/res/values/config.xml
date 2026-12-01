@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Copyright (C) 2026 The LineageOS Project
+    Licensed under the Apache License, Version 2.0
+-->
+<resources>
+    <!-- Broadcom BCM43362 legacy driver does not support live MAC randomization -->
+    <bool translatable="false" name="config_wifi_connected_mac_randomization_supported">false</bool>
+    <bool translatable="false" name="config_wifi_p2p_mac_randomization_supported">false</bool>
+    <bool translatable="false" name="config_wifi_ap_mac_randomization_supported">false</bool>
+</resources>

@@ -1,0 +1,43 @@
+diff --git a/src/com/android/settings/connecteddevice/usb/UsbBackend.java b/src/com/android/settings/connecteddevice/usb/UsbBackend.java
+index a8018a1ce0..d82939959c 100644
+--- a/src/com/android/settings/connecteddevice/usb/UsbBackend.java
++++ b/src/com/android/settings/connecteddevice/usb/UsbBackend.java
+@@ -108,12 +108,12 @@ public class UsbBackend {
+ 
+     public int getPowerRole() {
+         updatePorts();
+-        return mPortStatus == null ? POWER_ROLE_NONE : mPortStatus.getCurrentPowerRole();
++        return mPortStatus == null ? POWER_ROLE_SINK : mPortStatus.getCurrentPowerRole();
+     }
+ 
+     public int getDataRole() {
+         updatePorts();
+-        return mPortStatus == null ? DATA_ROLE_NONE : mPortStatus.getCurrentDataRole();
++        return mPortStatus == null ? DATA_ROLE_DEVICE : mPortStatus.getCurrentDataRole();
+     }
+ 
+     public void setPowerRole(int role) {
+@@ -163,7 +163,10 @@ public class UsbBackend {
+     }
+ 
+     public boolean isSingleDataRoleSupported() {
+-        return mPort != null && mPortStatus != null
++        if (mPort == null) {
++            return true;
++        }
++        return mPortStatus != null
+                 && ((!mPortStatus
+                 .isRoleCombinationSupported(POWER_ROLE_SINK, DATA_ROLE_HOST)
+                 && !mPortStatus
+@@ -175,7 +178,10 @@ public class UsbBackend {
+     }
+ 
+     public boolean isSinglePowerRoleSupported() {
+-        return mPort != null && mPortStatus != null
++        if (mPort == null) {
++            return true;
++        }
++        return mPortStatus != null
+                 && ((!mPortStatus
+                 .isRoleCombinationSupported(POWER_ROLE_SINK, DATA_ROLE_DEVICE)
+                 && !mPortStatus

@@ -1,0 +1,42 @@
+diff --git a/build/tasks/kernel.mk b/build/tasks/kernel.mk
+index 97aa37de..cb8931b6 100644
+--- a/build/tasks/kernel.mk
++++ b/build/tasks/kernel.mk
+@@ -269,7 +269,7 @@ KERNEL_ADDITIONAL_CONFIG_OUT := $(KERNEL_OUT)/.additional_config
+ # $(1): output path (The value passed to O=)
+ # $(2): target to build (eg. defconfig, modules, dtbo.img)
+ define internal-make-kernel-target
+-$(PATH_OVERRIDE) $(KERNEL_MAKE_CMD) $(KERNEL_MAKE_FLAGS) -C $(KERNEL_SRC) O=$(KERNEL_BUILD_OUT_PREFIX)$(1) ARCH=$(KERNEL_ARCH) $(KERNEL_CROSS_COMPILE) $(KERNEL_CLANG_TRIPLE) $(KERNEL_CC) $(KERNEL_LD) $(2)
++$(if $(KERNEL_HOST_PERL),mkdir -p $(KERNEL_BUILD_OUT_PREFIX)$(1)/.host_perl && ln -sf $(KERNEL_HOST_PERL) $(KERNEL_BUILD_OUT_PREFIX)$(1)/.host_perl/perl && )$(PATH_OVERRIDE) $(if $(KERNEL_HOST_PERL),PATH=$(KERNEL_BUILD_OUT_PREFIX)$(1)/.host_perl:$$PATH )$(KERNEL_MAKE_CMD) $(KERNEL_MAKE_FLAGS) -C $(KERNEL_SRC) O=$(KERNEL_BUILD_OUT_PREFIX)$(1) ARCH=$(KERNEL_ARCH) $(KERNEL_CROSS_COMPILE) $(KERNEL_CLANG_TRIPLE) $(KERNEL_CC) $(KERNEL_LD) $(2)
+ endef
+ 
+ # Generate kernel .config from a given defconfig
+diff --git a/config/BoardConfigKernel.mk b/config/BoardConfigKernel.mk
+index e26127a2..463d9d78 100644
+--- a/config/BoardConfigKernel.mk
++++ b/config/BoardConfigKernel.mk
+@@ -124,10 +124,24 @@ ifneq ($(TARGET_KERNEL_ADDITIONAL_FLAGS),)
+   KERNEL_MAKE_FLAGS += $(TARGET_KERNEL_ADDITIONAL_FLAGS)
+ endif
+ 
++KERNEL_PREBUILT_PERL_OK := $(shell $(BUILD_TOP)/prebuilts/tools-lineage/$(HOST_PREBUILT_TAG)/bin/perl -e 1 >/dev/null 2>&1 && echo true)
++
++ifeq ($(KERNEL_PREBUILT_PERL_OK),true)
+ TOOLS_PATH_OVERRIDE := \
+     PATH=$(BUILD_TOP)/prebuilts/tools-lineage/$(HOST_PREBUILT_TAG)/bin:$$PATH \
+     LD_LIBRARY_PATH=$(BUILD_TOP)/prebuilts/tools-lineage/$(HOST_PREBUILT_TAG)/lib:$$LD_LIBRARY_PATH \
+     PERL5LIB=$(BUILD_TOP)/prebuilts/tools-lineage/common/perl-base
++else
++# Prebuilt perl requires libcrypt.so.1 which is absent on newer Linux hosts.
++# Omit the incompatible 5.26 PERL5LIB and shadow only perl in kernel builds.
++TOOLS_PATH_OVERRIDE := \
++    PATH=$(BUILD_TOP)/prebuilts/tools-lineage/$(HOST_PREBUILT_TAG)/bin:$$PATH \
++    LD_LIBRARY_PATH=$(BUILD_TOP)/prebuilts/tools-lineage/$(HOST_PREBUILT_TAG)/lib:$$LD_LIBRARY_PATH
++KERNEL_HOST_PERL := $(firstword $(wildcard /usr/bin/perl))
++ifneq ($(KERNEL_HOST_PERL),)
++KERNEL_MAKE_FLAGS += PERL=$(KERNEL_HOST_PERL)
++endif
++endif
+ 
+ # Set DTBO image locations so the build system knows to build them
+ ifeq (true,$(filter true, $(TARGET_NEEDS_DTBOIMAGE) $(BOARD_KERNEL_SEPARATED_DTBO)))

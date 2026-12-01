@@ -1,0 +1,52 @@
+#OTA
+cm.updater.uri=https://raw.githubusercontent.com/VTEK-TEAM/CMupdater_API/cm-14.1/T00F.json
+
+# PowerVR SGX544MP2 (DDK 1.12) & HWUI / SurfaceFlinger fixes
+debug.hwui.use_partial_updates=false
+debug.hwui.render_dirty_regions=false
+debug.hwui.use_buffer_age=false
+ro.hwui.disable_hardware_bitmaps=true
+ro.surface_flinger.use_color_management=false
+ro.surface_flinger.has_HDR_display=false
+ro.surface_flinger.supports_background_blur=0
+debug.sf.enable_gl_backpressure=0
+debug.sf.luma_sampling=0
+debug.sf.early_phase_offset_ns=5000000
+debug.sf.early_gl_phase_offset_ns=5000000
+debug.sf.early_app_phase_offset_ns=1000000
+debug.sf.early_gl_app_phase_offset_ns=1000000
+debug.sf.latch_unsignaled=1
+ro.surface_flinger.max_frame_buffer_acquired_buffers=3
+ro.surface_flinger.use_context_priority=true
+
+# Disable crashing legacy nvm_server loop (mmgr/RIL manage modem NVM directly)
+persist.disable_NVM_Server=1
+
+# LMK & ART / Dex2oat performance tuning (compile onto /data)
+ro.lmk.critical_upgrade=true
+ro.lmk.upgrade_pressure=40
+ro.lmk.downgrade_pressure=60
+ro.lmk.kill_heaviest_task=false
+dalvik.vm.boot-dex2oat-threads=4
+dalvik.vm.dex2oat-threads=4
+dalvik.vm.image-dex2oat-filter=speed
+pm.dexopt.first-boot=speed
+pm.dexopt.boot=speed
+pm.dexopt.install=speed
+pm.dexopt.bg-dexopt=speed
+debug.stagefright.ccodec=0
+ro.rebootchargermode=false
+
+# Snappy UI transitions (0.5x animation scales)
+persist.sys.window_animation_scale=0.5
+persist.sys.transition_animation_scale=0.5
+persist.sys.animator_duration_scale=0.5
+
+# HWUI cache and SurfaceFlinger tuning for 2 GB RAM / 720p SGX544MP2
+ro.hwui.texture_cache_size=72
+ro.hwui.layer_cache_size=48
+ro.hwui.r_buffer_cache_size=8
+ro.hwui.path_cache_size=32
+ro.hwui.gradient_cache_size=1
+ro.hwui.drop_shadow_cache_size=6
+net.ipv4.tcp_congestion_control=westwood

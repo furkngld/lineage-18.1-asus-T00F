@@ -1,0 +1,10 @@
+diff --git a/rootdir/etc/public.libraries.android.txt b/rootdir/etc/public.libraries.android.txt
+index 405f5a9fc..3b258b3fb 100644
+--- a/rootdir/etc/public.libraries.android.txt
++++ b/rootdir/etc/public.libraries.android.txt
+@@ -26,3 +26,5 @@ libsync.so
+ libvulkan.so
+ libwebviewchromium_plat_support.so
+ libz.so
++libconscrypt_gmscore_jni.so
++libfmjni.so

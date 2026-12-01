@@ -1,0 +1,165 @@
+diff --git a/graphics/java/android/graphics/Bitmap.java b/graphics/java/android/graphics/Bitmap.java
+index f7877590869..f75e4e33ae5 100644
+--- a/graphics/java/android/graphics/Bitmap.java
++++ b/graphics/java/android/graphics/Bitmap.java
+@@ -29,6 +29,7 @@ import android.os.Build;
+ import android.os.Parcel;
+ import android.os.Parcelable;
+ import android.os.StrictMode;
++import android.os.SystemProperties;
+ import android.os.Trace;
+ import android.util.DisplayMetrics;
+ import android.util.Half;
+@@ -1265,7 +1266,9 @@ public final class Bitmap implements Parcelable {
+      * from the recorded drawing commands in the Picture source.
+      */
+     public static @NonNull Bitmap createBitmap(@NonNull Picture source) {
+-        return createBitmap(source, source.getWidth(), source.getHeight(), Config.HARDWARE);
++        final Config defaultConfig = SystemProperties.getBoolean(
++                "ro.hwui.disable_hardware_bitmaps", false) ? Config.ARGB_8888 : Config.HARDWARE;
++        return createBitmap(source, source.getWidth(), source.getHeight(), defaultConfig);
+     }
+ 
+     /**
+@@ -1293,11 +1296,16 @@ public final class Bitmap implements Parcelable {
+         if (config == null) {
+             throw new IllegalArgumentException("Config must not be null");
+         }
++        if (config == Config.HARDWARE && SystemProperties.getBoolean(
++                "ro.hwui.disable_hardware_bitmaps", false)) {
++            config = Config.ARGB_8888;
++        }
+         source.endRecording();
+         if (source.requiresHardwareAcceleration() && config != Config.HARDWARE) {
+             StrictMode.noteSlowCall("GPU readback");
+         }
+-        if (config == Config.HARDWARE || source.requiresHardwareAcceleration()) {
++        if ((config == Config.HARDWARE || source.requiresHardwareAcceleration())
++                && !SystemProperties.getBoolean("ro.hwui.disable_hardware_bitmaps", false)) {
+             final RenderNode node = RenderNode.create("BitmapTemporary", null);
+             node.setLeftTopRightBottom(0, 0, width, height);
+             node.setClipToBounds(false);
+diff --git a/libs/hwui/jni/BitmapFactory.cpp b/libs/hwui/jni/BitmapFactory.cpp
+index d4e27d81250..178bd80a8b2 100644
+--- a/libs/hwui/jni/BitmapFactory.cpp
++++ b/libs/hwui/jni/BitmapFactory.cpp
+@@ -20,6 +20,7 @@
+ #include <androidfw/Asset.h>
+ #include <androidfw/ResourceTypes.h>
+ #include <cutils/compiler.h>
++#include <cutils/properties.h>
+ #include <fcntl.h>
+ #include <memory>
+ #include <stdio.h>
+@@ -206,7 +207,9 @@ static jobject doDecode(JNIEnv* env, std::unique_ptr<SkStreamRewindable> stream,
+ 
+         jobject jconfig = env->GetObjectField(options, gOptions_configFieldID);
+         prefColorType = GraphicsJNI::getNativeBitmapColorType(env, jconfig);
+-        isHardware = GraphicsJNI::isHardwareConfig(env, jconfig);
++        static const bool sDisableHwBitmaps =
++                property_get_bool("ro.hwui.disable_hardware_bitmaps", false);
++        isHardware = !sDisableHwBitmaps && GraphicsJNI::isHardwareConfig(env, jconfig);
+         isMutable = env->GetBooleanField(options, gOptions_mutableFieldID);
+         requireUnpremultiplied = !env->GetBooleanField(options, gOptions_premultipliedFieldID);
+         javaBitmap = env->GetObjectField(options, gOptions_bitmapFieldID);
+diff --git a/libs/hwui/jni/ImageDecoder.cpp b/libs/hwui/jni/ImageDecoder.cpp
+index 41d939bd637..248cccee2c9 100644
+--- a/libs/hwui/jni/ImageDecoder.cpp
++++ b/libs/hwui/jni/ImageDecoder.cpp
+@@ -33,6 +33,7 @@
+ #include <SkStream.h>
+ 
+ #include <androidfw/Asset.h>
++#include <cutils/properties.h>
+ #include <fcntl.h>
+ #include <sys/stat.h>
+ 
+@@ -274,7 +275,9 @@ static jobject ImageDecoder_nDecodeBitmap(JNIEnv* env, jobject /*clazz*/, jlong
+         colorType = decoder->mCodec->computeOutputColorType(colorType);
+     }
+ 
+-    const bool isHardware = !requireMutable
++    static const bool sDisableHwBitmaps =
++            property_get_bool("ro.hwui.disable_hardware_bitmaps", false);
++    const bool isHardware = !sDisableHwBitmaps && !requireMutable
+         && (allocator == kDefault_Allocator ||
+             allocator == kHardware_Allocator)
+         && colorType != kGray_8_SkColorType;
+diff --git a/packages/SystemUI/shared/src/com/android/systemui/shared/recents/model/ThumbnailData.java b/packages/SystemUI/shared/src/com/android/systemui/shared/recents/model/ThumbnailData.java
+index 1e505801c2c..993558dfce9 100644
+--- a/packages/SystemUI/shared/src/com/android/systemui/shared/recents/model/ThumbnailData.java
++++ b/packages/SystemUI/shared/src/com/android/systemui/shared/recents/model/ThumbnailData.java
+@@ -29,6 +29,7 @@ import android.graphics.GraphicBuffer;
+ import android.graphics.Point;
+ import android.graphics.Rect;
+ import android.hardware.HardwareBuffer;
++import android.os.SystemProperties;
+ import android.util.Log;
+ 
+ /**
+@@ -72,7 +73,16 @@ public class ThumbnailData {
+             thumbnail = Bitmap.createBitmap(taskSize.x, taskSize.y, ARGB_8888);
+             thumbnail.eraseColor(Color.BLACK);
+         } else {
+-            thumbnail = Bitmap.wrapHardwareBuffer(buffer, snapshot.getColorSpace());
++            Bitmap bitmap = Bitmap.wrapHardwareBuffer(buffer, snapshot.getColorSpace());
++            if (bitmap != null
++                    && SystemProperties.getBoolean("ro.hwui.disable_hardware_bitmaps", false)) {
++                Bitmap swBitmap = bitmap.copy(ARGB_8888, false);
++                if (swBitmap != null) {
++                    bitmap.recycle();
++                    bitmap = swBitmap;
++                }
++            }
++            thumbnail = bitmap;
+         }
+         insets = new Rect(snapshot.getContentInsets());
+         orientation = snapshot.getOrientation();
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/StatusBar.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/StatusBar.java
+index ebbefbe4524..3877733a68d 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/StatusBar.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/StatusBar.java
+@@ -2906,8 +2906,10 @@ public class StatusBar extends SystemUI implements DemoMode,
+ 
+         final boolean afterKeyguardGone = mActivityIntentHelper.wouldLaunchResolverActivity(
+                 intent, mLockscreenUserManager.getCurrentUserId());
++        final AssistManager assistManager = mAssistManagerLazy.get();
++
+         Runnable runnable = () -> {
+-            mAssistManagerLazy.get().hideAssist();
++            assistManager.hideAssist();
+             intent.setFlags(
+                     Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+             intent.addFlags(flags);
+diff --git a/services/core/java/com/android/server/WiredAccessoryManager.java b/services/core/java/com/android/server/WiredAccessoryManager.java
+index e4600330f2e..1fbb8915b53 100644
+--- a/services/core/java/com/android/server/WiredAccessoryManager.java
++++ b/services/core/java/com/android/server/WiredAccessoryManager.java
+@@ -761,9 +761,11 @@ final class WiredAccessoryManager implements WiredAccessoryCallbacks {
+             int []maskAndState = {0,0};
+             // extcon event state changes from kernel4.9
+             // new state will be like STATE=MICROPHONE=1\nHEADPHONE=0
+-            updateBit(maskAndState, BIT_HEADSET_NO_MIC, status, "HEADPHONE") ;
+-            updateBit(maskAndState, BIT_HEADSET, status,"MICROPHONE") ;
+-            updateBit(maskAndState, BIT_HDMI_AUDIO, status,"HDMI") ;
++            if (!mUseDevInputEventForAudioJack) {
++                updateBit(maskAndState, BIT_HEADSET_NO_MIC, status, "HEADPHONE");
++                updateBit(maskAndState, BIT_HEADSET, status, "MICROPHONE");
++            }
++            updateBit(maskAndState, BIT_HDMI_AUDIO, status, "HDMI");
+             updateBit(maskAndState, BIT_LINEOUT, status,"LINE-OUT") ;
+             if (LOG) Slog.v(TAG, "mask " + maskAndState[0] + " state " + maskAndState[1]);
+             return Pair.create(maskAndState[0],maskAndState[1]);
+diff --git a/services/core/java/com/android/server/policy/PhoneWindowManager.java b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+index 28724e2ebe9..00c36ded1b5 100644
+--- a/services/core/java/com/android/server/policy/PhoneWindowManager.java
++++ b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+@@ -360,7 +360,7 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+     }
+ 
+     /** Amount of time (in milliseconds) to wait for windows drawn before powering on. */
+-    static final int WAITING_FOR_DRAWN_TIMEOUT = 1000;
++    static final int WAITING_FOR_DRAWN_TIMEOUT = 150;
+ 
+     /** Amount of time (in milliseconds) a toast window can be shown. */
+     public static final int TOAST_WINDOW_TIMEOUT = 3500; // 3.5 seconds

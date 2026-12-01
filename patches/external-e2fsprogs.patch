@@ -1,0 +1,29 @@
+diff --git a/misc/mke2fs.c b/misc/mke2fs.c
+index 879e3914..60a111cb 100644
+--- a/misc/mke2fs.c
++++ b/misc/mke2fs.c
+@@ -1593,10 +1593,21 @@ static void PRS(int argc, char *argv[])
+ #endif /* _SC_PAGESIZE */
+ #endif /* HAVE_SYSCONF */
+ 
+-	if ((tmp = getenv("MKE2FS_CONFIG")) != NULL)
+-		config_fn[0] = tmp;
+ 	profile_set_syntax_err_cb(syntax_err_report);
+-	retval = profile_init(config_fn, &profile);
++	if ((tmp = getenv("MKE2FS_CONFIG")) != NULL) {
++		config_fn[0] = tmp;
++		retval = profile_init(config_fn, &profile);
++	} else {
++#ifdef __ANDROID__
++		retval = profile_init(config_fn, &profile);
++#else
++		/*
++		 * Host build tools must stay hermetic and not inherit host
++		 * /etc/mke2fs.conf options unknown to mke2fs 1.45.4.
++		 */
++		retval = ENOENT;
++#endif
++	}
+ 	if (retval == ENOENT) {
+ 		retval = profile_init(default_files, &profile);
+ 		if (retval)

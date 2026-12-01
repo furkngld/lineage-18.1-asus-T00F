@@ -1,0 +1,1633 @@
+diff --git a/jni/fmr/Android.mk b/jni/fmr/Android.mk
+index f4e7e68..1b31cb4 100644
+--- a/jni/fmr/Android.mk
++++ b/jni/fmr/Android.mk
+@@ -33,6 +33,8 @@ LOCAL_SHARED_LIBRARIES := \
+     libcutils \
+     libdl \
+     libmedia \
++    libaudioclient \
++    libutils \
+     liblog
+ 
+ LOCAL_MODULE := libfmjni
+diff --git a/jni/fmr/common.cpp b/jni/fmr/common.cpp
+index 7a42c97..3136750 100644
+--- a/jni/fmr/common.cpp
++++ b/jni/fmr/common.cpp
+@@ -15,13 +15,459 @@
+  */
+ 
+ #include "fmr.h"
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <poll.h>
++#include <time.h>
++#include <media/AudioSystem.h>
+ 
+ #ifdef LOG_TAG
+ #undef LOG_TAG
+ #endif
+ #define LOG_TAG "FMLIB_COM"
+ 
+-static int g_stopscan = 0;
++static volatile int g_stopscan = 0;
++static int s_fm_sock = -1;
++static pthread_mutex_t s_fm_mutex = PTHREAD_MUTEX_INITIALIZER;
++static uint16_t s_fm_vol = 0x00CC;
++static uint8_t s_fm_rssi_th = 88; // calibrated attenuation threshold (default -88 dBm)
++static uint8_t s_fm_snr_th = 5;   // BCM2076B1 HW search SNR threshold
++
++// Broadcom BCM2076B1 FM I2C-over-HCI (0xFC15) protocol & registers
++// HCI payload format: [reg (1B), op (0x00=WRITE, 0x01=READ), data_or_len...]
++#define BCM_FM_OP_WRITE            0x00
++#define BCM_FM_OP_READ             0x01
++
++#define BCM_FM_REG_RDS_SYS         0x00
++#define BCM_FM_REG_CTRL            0x01
++#define BCM_FM_REG_RDS_CTL0        0x02
++#define BCM_FM_REG_AUDIO_CTRL0     0x05
++#define BCM_FM_REG_SEARCH_RSSI_TH  0x07
++#define BCM_FM_REG_SNR_TH          0x08
++#define BCM_FM_REG_SEARCH_CTRL     0x09
++#define BCM_FM_REG_FREQ            0x0A
++#define BCM_FM_REG_RSSI            0x0F
++#define BCM_FM_REG_INT_MASK        0x10
++#define BCM_FM_REG_INT_FLAG        0x12
++#define BCM_FM_REG_RDS_WLINE       0x14
++#define BCM_FM_REG_PCM_ROUTE       0x4D
++#define BCM_FM_REG_RDS_DATA        0x80
++#define BCM_FM_REG_COS_TH          0xDE
++#define BCM_FM_REG_SNR             0xDF
++#define BCM_FM_REG_VOLUME          0xF8
++#define BCM_FM_REG_SEARCH_BOUNDARY 0xFB
++#define BCM_FM_REG_SEARCH_METHOD   0xFC
++#define BCM_FM_REG_SCH_STEP        0xFD
++#define BCM_FM_REG_SEARCH_MODE     0xFE
++#define BCM_FM_REG_PRESET_DATA     0xFF
++
++struct bcm_rds_state {
++    int enabled;
++    uint16_t pi;
++    uint16_t blk_a;
++    uint16_t blk_b;
++    uint16_t blk_c;
++    uint8_t have_mask;
++    uint8_t ps_mask;
++    uint8_t ps_buf[8];
++    uint8_t ps_sent[8];
++    uint8_t rt_ab;
++    uint8_t rt_ab_valid;
++    uint16_t rt_mask;
++    uint8_t rt_len;
++    uint8_t rt_buf[64];
++    uint8_t rt_sent[64];
++};
++
++static struct bcm_rds_state s_rds = {0};
++
++static void bcm_fm_rds_reset(int keep_enabled)
++{
++    int en = keep_enabled ? s_rds.enabled : 0;
++    memset(&s_rds, 0, sizeof(s_rds));
++    s_rds.enabled = en;
++    memset(s_rds.ps_buf, ' ', sizeof(s_rds.ps_buf));
++    memset(s_rds.rt_buf, ' ', sizeof(s_rds.rt_buf));
++}
++
++static int64_t now_ms(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (int64_t)ts.tv_sec * 1000LL + (ts.tv_nsec / 1000000LL);
++}
++
++static int read_exact_timeout(int fd, uint8_t *buf, size_t len, int64_t deadline_ms)
++{
++    size_t off = 0;
++    while (off < len) {
++        int64_t rem = deadline_ms - now_ms();
++        if (rem <= 0) {
++            return -1;
++        }
++        struct pollfd pfd;
++        pfd.fd = fd;
++        pfd.events = POLLIN;
++        pfd.revents = 0;
++        int pr = poll(&pfd, 1, (int)rem);
++        if (pr < 0) {
++            if (errno == EINTR) continue;
++            return -1;
++        }
++        if (pr == 0 || !(pfd.revents & POLLIN)) {
++            return -1;
++        }
++        ssize_t nr = read(fd, buf + off, len - off);
++        if (nr < 0) {
++            if (errno == EINTR || errno == EAGAIN) continue;
++            return -1;
++        }
++        if (nr == 0) {
++            return -1;
++        }
++        off += (size_t)nr;
++    }
++    return 0;
++}
++
++static int fm_send_fc15_cmd(int sock, const uint8_t *params, uint8_t param_len, uint8_t *resp_buf, size_t resp_max)
++{
++    if (sock < 0 || param_len < 2) return -1;
++    uint8_t pkt[256];
++    pkt[0] = 0x01; // HCI Command
++    pkt[1] = 0x15; // 0xFC15 LSB
++    pkt[2] = 0xFC; // 0xFC15 MSB
++    pkt[3] = param_len;
++    memcpy(&pkt[4], params, param_len);
++
++    size_t total_len = 4 + param_len;
++    pthread_mutex_lock(&s_fm_mutex);
++    if (write(sock, pkt, total_len) != (ssize_t)total_len) {
++        LOGE("fm_send_fc15_cmd: write failed: %s", strerror(errno));
++        pthread_mutex_unlock(&s_fm_mutex);
++        return -1;
++    }
++
++    int64_t deadline_ms = now_ms() + 3500;
++    while (now_ms() < deadline_ms) {
++        uint8_t pkt_type = 0;
++        if (read_exact_timeout(sock, &pkt_type, 1, deadline_ms) < 0) {
++            break;
++        }
++        if (pkt_type != 0x04) {
++            continue;
++        }
++        uint8_t hdr[2] = {0};
++        if (read_exact_timeout(sock, hdr, 2, deadline_ms) < 0) {
++            break;
++        }
++        uint8_t evt_code = hdr[0];
++        uint8_t plen = hdr[1];
++        uint8_t payload[256] = {0};
++        if (plen > 0 && read_exact_timeout(sock, payload, plen, deadline_ms) < 0) {
++            break;
++        }
++        if (evt_code == 0x0E && plen >= 6 &&
++            payload[1] == 0x15 && payload[2] == 0xFC &&
++            payload[4] == params[0] && payload[5] == params[1]) {
++            if (payload[3] != 0x00) {
++                LOGE("fm_send_fc15_cmd: reg 0x%02x op %d status 0x%02x", params[0], params[1], payload[3]);
++                pthread_mutex_unlock(&s_fm_mutex);
++                return -1;
++            }
++            size_t frame_len = 3 + (size_t)plen;
++            if (resp_buf && resp_max > 0) {
++                uint8_t frame[260];
++                frame[0] = 0x04;
++                frame[1] = evt_code;
++                frame[2] = plen;
++                if (plen > 0) {
++                    memcpy(&frame[3], payload, plen);
++                }
++                size_t cpy = frame_len < resp_max ? frame_len : resp_max;
++                memcpy(resp_buf, frame, cpy);
++            }
++            pthread_mutex_unlock(&s_fm_mutex);
++            return (int)frame_len;
++        }
++    }
++    pthread_mutex_unlock(&s_fm_mutex);
++    LOGE("fm_send_fc15_cmd: timeout/mismatch for reg 0x%02x op %d", params[0], params[1]);
++    return -1;
++}
++
++static int bcm_fm_write_reg8(int sock, uint8_t reg, uint8_t val)
++{
++    uint8_t payload[3] = { reg, BCM_FM_OP_WRITE, val };
++    return (fm_send_fc15_cmd(sock, payload, sizeof(payload), NULL, 0) > 0) ? 0 : -1;
++}
++
++static int bcm_fm_write_reg16(int sock, uint8_t reg, uint16_t val)
++{
++    uint8_t payload[4] = {
++        reg,
++        BCM_FM_OP_WRITE,
++        (uint8_t)(val & 0xFF),
++        (uint8_t)((val >> 8) & 0xFF)
++    };
++    return (fm_send_fc15_cmd(sock, payload, sizeof(payload), NULL, 0) > 0) ? 0 : -1;
++}
++
++static int bcm_fm_write_boundary(int sock, uint32_t high_khz, uint32_t low_khz)
++{
++    uint16_t high_off = (uint16_t)((high_khz >= 64000) ? (high_khz - 64000) : 0);
++    uint16_t low_off = (uint16_t)((low_khz >= 64000) ? (low_khz - 64000) : 0);
++    // BCM2076B1 0xFB expects [HIGH_lo, HIGH_hi, LOW_lo, LOW_hi]
++    uint8_t payload[6] = {
++        BCM_FM_REG_SEARCH_BOUNDARY,
++        BCM_FM_OP_WRITE,
++        (uint8_t)(high_off & 0xFF),
++        (uint8_t)((high_off >> 8) & 0xFF),
++        (uint8_t)(low_off & 0xFF),
++        (uint8_t)((low_off >> 8) & 0xFF)
++    };
++    return (fm_send_fc15_cmd(sock, payload, sizeof(payload), NULL, 0) > 0) ? 0 : -1;
++}
++
++static int bcm_fm_read_buf(int sock, uint8_t reg, uint8_t len, uint8_t *out)
++{
++    uint8_t payload[3] = { reg, BCM_FM_OP_READ, len };
++    uint8_t resp[264] = {0};
++    int r = fm_send_fc15_cmd(sock, payload, sizeof(payload), resp, sizeof(resp));
++    if (r >= 9 + (int)len) {
++        if (out != NULL && len > 0) {
++            memcpy(out, &resp[9], len);
++        }
++        return 0;
++    }
++    return -1;
++}
++
++static int bcm_fm_read_reg(int sock, uint8_t reg, uint8_t len, uint16_t *val)
++{
++    uint8_t buf[2] = {0};
++    if (len == 0 || len > sizeof(buf)) {
++        return -1;
++    }
++    if (bcm_fm_read_buf(sock, reg, len, buf) == 0 && val != NULL) {
++        *val = (len == 1) ? buf[0] : (uint16_t)(buf[0] | (buf[1] << 8));
++        return 0;
++    }
++    return -1;
++}
++
++static void bcm_fm_band_limits(int band, uint32_t *low_khz, uint32_t *high_khz)
++{
++    *low_khz = (band == FM_BAND_JAPAN || band == FM_BAND_JAPANW) ? 76000 : 87500;
++    *high_khz = (band == FM_BAND_JAPAN) ? 96000 : 108000;
++}
++
++static int bcm_fm_wait_search_int(int fd, uint16_t *out_flag, int timeout_ms)
++{
++    int64_t deadline_ms = now_ms() + timeout_ms;
++    while (now_ms() < deadline_ms) {
++        if (g_stopscan) {
++            (void)bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_CTRL, 0x00);
++            if (out_flag) *out_flag = 0;
++            return -1;
++        }
++        uint16_t flg = 0;
++        if (bcm_fm_read_reg(fd, BCM_FM_REG_INT_FLAG, 2, &flg) < 0) {
++            (void)bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_CTRL, 0x00);
++            if (out_flag) *out_flag = 0;
++            return -1;
++        }
++        if (flg & 0x0003) {
++            if (out_flag) *out_flag = flg;
++            return 0;
++        }
++        usleep(15000);
++    }
++    (void)bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_CTRL, 0x00);
++    if (out_flag) *out_flag = 0;
++    return -1;
++}
++
++static int cmp_u8(const void *a, const void *b)
++{
++    return (int)(*(const uint8_t *)a) - (int)(*(const uint8_t *)b);
++}
++
++static int bcm_fm_run_nfe(int fd, uint32_t low_khz, uint8_t *out_rssi_th)
++{
++    uint16_t tmp = 0, flg = 0;
++    uint8_t fallback = 88;
++    if (bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_METHOD, 0x02) < 0 ||
++        bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_MODE, 0x00) < 0 ||
++        bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_RSSI_TH, 0xB2) < 0 ||
++        bcm_fm_write_reg16(fd, BCM_FM_REG_FREQ, (uint16_t)(low_khz - 64000)) < 0) {
++        *out_rssi_th = fallback;
++        return -1;
++    }
++    (void)bcm_fm_read_reg(fd, BCM_FM_REG_INT_FLAG, 2, &tmp);
++    if (bcm_fm_write_reg16(fd, BCM_FM_REG_INT_MASK, 0x0003) < 0 ||
++        bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_CTRL, 0x02) < 0) {
++        *out_rssi_th = fallback;
++        return -1;
++    }
++    int wait_ret = bcm_fm_wait_search_int(fd, &flg, 15000);
++    uint8_t raw[200] = {0};
++    int read_ret = (wait_ret == 0) ? bcm_fm_read_buf(fd, BCM_FM_REG_PRESET_DATA, 200, raw) : -1;
++    (void)bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_CTRL, 0x00);
++
++    if (g_stopscan) {
++        return -1;
++    }
++    if (wait_ret < 0 || read_ret < 0) {
++        LOGW("BCM2076B1: NFE unavailable (wait=%d read=%d), using default rssi_th=%u\n",
++             wait_ret, read_ret, fallback);
++        *out_rssi_th = fallback;
++        return 0;
++    }
++
++    uint8_t attens[200];
++    int nvalid = 0;
++    for (int i = 0; i < 200; i++) {
++        if (raw[i] != 0) {
++            attens[nvalid++] = (uint8_t)(128 - (raw[i] & 0x7F));
++        }
++    }
++    if (nvalid < 16) {
++        *out_rssi_th = fallback;
++        return 0;
++    }
++    qsort(attens, (size_t)nvalid, sizeof(uint8_t), cmp_u8);
++    uint8_t nfe_med = attens[nvalid / 2];
++    int th = (int)nfe_med - 10;
++    if (th < 88) th = 88;
++    if (th > 96) th = 96;
++    *out_rssi_th = (uint8_t)th;
++    LOGI("BCM2076B1: NFE samples=%d median=%u (-%u dBm) -> rssi_th=%u (-%u dBm)\n",
++         nvalid, nfe_med, nfe_med, *out_rssi_th, *out_rssi_th);
++    return 0;
++}
++
++static int bcm_fm_hw_search_one(int fd, uint32_t start_khz, int dir_up, uint8_t rssi_th,
++                                uint8_t snr_th, uint32_t *found_khz, int *band_limit)
++{
++    uint16_t tmp = 0, flg = 0;
++    *band_limit = 0;
++    if (bcm_fm_write_reg16(fd, BCM_FM_REG_SCH_STEP, 0x0064) < 0 ||
++        bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_METHOD, 0x00) < 0 ||
++        bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_MODE, 0x00) < 0 ||
++        bcm_fm_write_reg8(fd, BCM_FM_REG_SNR_TH, snr_th) < 0 ||
++        bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_RSSI_TH,
++                          (uint8_t)((dir_up ? 0x80 : 0x00) | (rssi_th & 0x7F))) < 0 ||
++        bcm_fm_write_reg16(fd, BCM_FM_REG_FREQ, (uint16_t)(start_khz - 64000)) < 0) {
++        return -1;
++    }
++    (void)bcm_fm_read_reg(fd, BCM_FM_REG_INT_FLAG, 2, &tmp);
++    if (bcm_fm_write_reg16(fd, BCM_FM_REG_INT_MASK, 0x0003) < 0 ||
++        bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_CTRL, 0x02) < 0) {
++        return -1;
++    }
++    int wait_ret = bcm_fm_wait_search_int(fd, &flg, 15000);
++    (void)bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_CTRL, 0x00);
++    if (wait_ret < 0) {
++        return -1;
++    }
++    if (flg & 0x0002) {
++        *band_limit = 1;
++        return 0;
++    }
++    uint16_t foff = 0;
++    if (bcm_fm_read_reg(fd, BCM_FM_REG_FREQ, 2, &foff) < 0) {
++        return -1;
++    }
++    *found_khz = 64000u + (uint32_t)foff;
++    return 0;
++}
++
++static int bcm_fm_append_unique(uint16_t *tbl, int *count, int max_out, uint16_t freq_100,
++                                uint16_t min_100, uint16_t max_100)
++{
++    if (freq_100 < min_100 || freq_100 > max_100 || *count >= max_out) {
++        return 0;
++    }
++    for (int i = 0; i < *count; i++) {
++        if (tbl[i] == freq_100) {
++            return 0;
++        }
++    }
++    tbl[(*count)++] = freq_100;
++    return 1;
++}
++
++static int bcm_fm_run_preset_scan(int fd, uint32_t low_khz, uint32_t high_khz,
++                                  uint8_t rssi_th, uint8_t snr_th,
++                                  uint16_t *tbl, int *count, int max_out)
++{
++    const uint8_t max_presets = 48; // 0x30 * 4 = 192 bytes fits single 0xFF HCI read
++    uint16_t min_100 = (uint16_t)(low_khz / 100);
++    uint16_t max_100 = (uint16_t)(high_khz / 100);
++    uint32_t cur_khz = low_khz;
++
++    for (int pass = 0; pass < 3 && cur_khz <= high_khz && *count < max_out && !g_stopscan; pass++) {
++        uint16_t tmp = 0, flg = 0;
++        if (bcm_fm_write_reg16(fd, BCM_FM_REG_SCH_STEP, 0x0064) < 0 ||
++            bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_METHOD, 0x01) < 0 ||
++            bcm_fm_write_reg8(fd, BCM_FM_REG_SNR_TH, snr_th) < 0 ||
++            bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_MODE, max_presets) < 0 ||
++            bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_RSSI_TH, (uint8_t)(0x80 | (rssi_th & 0x7F))) < 0 ||
++            bcm_fm_write_reg16(fd, BCM_FM_REG_FREQ, (uint16_t)(cur_khz - 64000)) < 0) {
++            return -1;
++        }
++        (void)bcm_fm_read_reg(fd, BCM_FM_REG_INT_FLAG, 2, &tmp);
++        if (bcm_fm_write_reg16(fd, BCM_FM_REG_INT_MASK, 0x0003) < 0 ||
++            bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_CTRL, 0x02) < 0) {
++            return -1;
++        }
++
++        int wait_ret = bcm_fm_wait_search_int(fd, &flg, 15000);
++        uint8_t pbuf[192] = {0};
++        int read_ret = (wait_ret == 0) ? bcm_fm_read_buf(fd, BCM_FM_REG_PRESET_DATA, 192, pbuf) : -1;
++        (void)bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_CTRL, 0x00);
++
++        if (g_stopscan || wait_ret < 0 || read_ret < 0) {
++            return -1;
++        }
++
++        int pass_cnt = 0;
++        uint32_t last_khz = cur_khz;
++        for (int i = 0; i < max_presets; i++) {
++            uint16_t val = (uint16_t)(pbuf[i * 4] | (pbuf[i * 4 + 1] << 8));
++            uint8_t rraw = pbuf[i * 4 + 2];
++            int8_t snr = (int8_t)pbuf[i * 4 + 3];
++            if (val == 0 && rraw == 0 && snr == 0) {
++                break;
++            }
++            pass_cnt++;
++            uint32_t khz = 64000u + (uint32_t)val;
++            last_khz = khz;
++            uint16_t freq_100 = (uint16_t)((khz + 50) / 100);
++            bcm_fm_append_unique(tbl, count, max_out, freq_100, min_100, max_100);
++        }
++        LOGI("BCM2076B1: Preset pass %d start=%u kHz found=%d flg=0x%04x total=%d\n",
++             pass, cur_khz, pass_cnt, flg, *count);
++
++        if ((flg & 0x0002) || pass_cnt < max_presets || last_khz + 100 <= cur_khz) {
++            break;
++        }
++        cur_khz = last_khz + 100;
++    }
++    return 0;
++}
++
++static int bcm_fm_tune_khz(int sock, uint32_t freq_khz)
++{
++    uint16_t bcm_freq = (uint16_t)((freq_khz >= 64000) ? (freq_khz - 64000) : 0);
++    uint16_t tmp = 0;
++    if (bcm_fm_write_reg16(sock, BCM_FM_REG_FREQ, bcm_freq) < 0) return -1;
++    (void)bcm_fm_read_reg(sock, BCM_FM_REG_INT_FLAG, 2, &tmp); // clear pending flags
++    if (bcm_fm_write_reg16(sock, BCM_FM_REG_INT_MASK, 0x0003) < 0) return -1;
++    if (bcm_fm_write_reg8(sock, BCM_FM_REG_SEARCH_CTRL, 0x01) < 0) return -1;
++    return 0;
++}
+ 
+ int COM_open_dev(const char *pname, int *fd)
+ {
+@@ -34,9 +480,28 @@ int COM_open_dev(const char *pname, int *fd)
+     LOGI("COM_open_dev start\n");
+     tmp = open(pname, O_RDWR);
+     if (tmp < 0) {
+-        LOGI("Open %s failed (%s), opening virtual FM device for BCM2076\n", pname, strerror(errno));
+-        tmp = open("/dev/null", O_RDWR);
+-        ret = 0;
++        LOGI("Open %s failed (%s), connecting to /dev/socket/fm/brcm_fm_hci\n", pname, strerror(errno));
++        int sock = socket(AF_UNIX, SOCK_STREAM, 0);
++        if (sock >= 0) {
++            struct sockaddr_un addr;
++            memset(&addr, 0, sizeof(addr));
++            addr.sun_family = AF_UNIX;
++            strncpy(addr.sun_path, "/dev/socket/fm/brcm_fm_hci", sizeof(addr.sun_path) - 1);
++            if (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) == 0) {
++                tmp = sock;
++                s_fm_sock = sock;
++                ret = 0;
++                LOGI("Connected to /dev/socket/fm/brcm_fm_hci successfully [fd=%d]\n", tmp);
++            } else {
++                LOGE("connect /dev/socket/fm/brcm_fm_hci failed: %s\n", strerror(errno));
++                close(sock);
++                tmp = -1;
++                ret = -ERR_INVALID_FD;
++            }
++        } else {
++            LOGE("socket AF_UNIX failed: %s\n", strerror(errno));
++            ret = -ERR_INVALID_FD;
++        }
+     }
+     *fd = tmp;
+     LOGI("%s, [fd=%d] [ret=%d]\n", __func__, *fd, ret);
+@@ -48,7 +513,12 @@ int COM_close_dev(int fd)
+     int ret = 0;
+ 
+     LOGI("COM_close_dev start\n");
+-    ret = close(fd);
++    if (fd >= 0) {
++        if (fd == s_fm_sock) {
++            s_fm_sock = -1;
++        }
++        ret = close(fd);
++    }
+     if (ret) {
+         LOGE("%s, failed\n", __func__);
+     }
+@@ -69,10 +539,40 @@ int COM_pwr_up(int fd, int band, int freq)
+     parm.hilo = FM_AUTO_HILO_OFF;
+     parm.space = FM_SEEK_SPACE;
+ 
+-    ret = ioctl(fd, FM_IOCTL_POWERUP, &parm);
+-    if (ret) {
+-        LOGW("%s ioctl fallback, emulating BCM2076 powerup\n", __func__);
++    if (fd >= 0 && fd == s_fm_sock) {
++        LOGI("BCM2076B1: Initializing FM Radio registers (0xFC15)\n");
++        g_stopscan = 0;
++        bcm_fm_rds_reset(0);
++        if (bcm_fm_write_reg8(fd, BCM_FM_REG_RDS_SYS, 0x03) < 0) return -1;
++        usleep(150000);
++        if (bcm_fm_write_reg8(fd, BCM_FM_REG_RDS_CTL0, 0x02) < 0) return -1;
++        (void)bcm_fm_write_reg8(fd, BCM_FM_REG_RDS_WLINE, 0x0C);
++        // Band boundaries: US/Europe 87.5 - 108.0 MHz (Japan 76.0 - 108.0 MHz)
++        uint32_t low_khz = 87500, high_khz = 108000;
++        bcm_fm_band_limits(band, &low_khz, &high_khz);
++        if (bcm_fm_write_boundary(fd, high_khz, low_khz) < 0) return -1;
++        uint8_t ctrl = (band == FM_BAND_JAPAN || band == FM_BAND_JAPANW) ? 0x03 : 0x02;
++        if (bcm_fm_write_reg8(fd, BCM_FM_REG_CTRL, ctrl) < 0) return -1;
++        if (bcm_fm_write_reg16(fd, BCM_FM_REG_SCH_STEP, 0x0064) < 0) return -1;
++        if (bcm_fm_write_reg8(fd, BCM_FM_REG_SNR_TH, s_fm_snr_th) < 0) return -1;
++        // Clear bit 7 of PCM_ROUTE (0x4D) to route FM audio via Analog DAC -> RT5647 (not BT SCO)
++        uint16_t r4d = 0;
++        if (bcm_fm_read_reg(fd, BCM_FM_REG_PCM_ROUTE, 1, &r4d) == 0) {
++            (void)bcm_fm_write_reg8(fd, BCM_FM_REG_PCM_ROUTE, (uint8_t)(r4d & 0x7F));
++        }
++        // Analog DAC ON + auto stereo + RF mute/blend + 50us de-emphasis, unmuted
++        if (bcm_fm_write_reg16(fd, BCM_FM_REG_AUDIO_CTRL0, 0x001C) < 0) return -1;
++        if (bcm_fm_write_reg16(fd, BCM_FM_REG_VOLUME, s_fm_vol) < 0) return -1;
++
++        uint32_t freq_khz = (uint32_t)freq * 100;
++        if (bcm_fm_tune_khz(fd, freq_khz) < 0) return -1;
++        usleep(60000);
+         ret = 0;
++    } else {
++        ret = ioctl(fd, FM_IOCTL_POWERUP, &parm);
++        if (ret) {
++            LOGE("%s ioctl failed: %s\n", __func__, strerror(errno));
++        }
+     }
+     LOGD("%s, [fd=%d] [ret=%d]\n", __func__, fd, ret);
+     return ret;
+@@ -82,10 +582,16 @@ int COM_pwr_down(int fd, int type)
+ {
+     int ret = 0;
+     LOGI("%s, [type=%d]\n", __func__, type);
+-    ret = ioctl(fd, FM_IOCTL_POWERDOWN, &type);
+-    if (ret) {
+-        LOGW("%s ioctl fallback, emulating BCM2076 powerdown\n", __func__);
+-        ret = 0;
++    if (fd >= 0 && fd == s_fm_sock) {
++        LOGI("BCM2076B1: Powering down FM (0xFC15)\n");
++        android::AudioSystem::setParameters(android::String8("fm_route=disabled;route-fm=off"));
++        (void)bcm_fm_write_reg16(fd, BCM_FM_REG_AUDIO_CTRL0, 0x0002);
++        ret = bcm_fm_write_reg8(fd, BCM_FM_REG_RDS_SYS, 0x00);
++    } else {
++        ret = ioctl(fd, FM_IOCTL_POWERDOWN, &type);
++        if (ret) {
++            LOGE("%s ioctl failed: %s\n", __func__, strerror(errno));
++        }
+     }
+     LOGD("%s, [fd=%d] [ret=%d]\n", __func__, fd, ret);
+     return ret;
+@@ -189,10 +695,27 @@ int COM_tune(int fd, int freq, int band)
+     parm.hilo = FM_AUTO_HILO_OFF;
+     parm.space = FM_SEEK_SPACE;
+ 
+-    ret = ioctl(fd, FM_IOCTL_TUNE, &parm);
+-    if (ret) {
+-        LOGW("%s ioctl fallback, emulating BCM2076 tune [freq=%d]\n", __func__, freq);
+-        ret = 0;
++    if (fd >= 0 && fd == s_fm_sock) {
++        uint32_t freq_khz = (uint32_t)freq * 100;
++        LOGI("BCM2076B1: Tuning to %u kHz (0xFC15)\n", freq_khz);
++        bcm_fm_rds_reset(1);
++        ret = bcm_fm_tune_khz(fd, freq_khz);
++        if (ret == 0) {
++            usleep(60000);
++            uint8_t rds_flush[240];
++            (void)bcm_fm_read_buf(fd, BCM_FM_REG_RDS_DATA, 240, rds_flush);
++            uint16_t readback = 0, rssi_raw = 0, snr_raw = 0;
++            (void)bcm_fm_read_reg(fd, BCM_FM_REG_FREQ, 2, &readback);
++            (void)bcm_fm_read_reg(fd, BCM_FM_REG_RSSI, 1, &rssi_raw);
++            (void)bcm_fm_read_reg(fd, BCM_FM_REG_SNR, 1, &snr_raw);
++            LOGI("BCM2076B1: Tuned freq_off=0x%04x (%u kHz), RSSI=%d, SNR=%d\n",
++                 readback, (uint32_t)readback + 64000, (int)(int8_t)rssi_raw, (int)(int8_t)snr_raw);
++        }
++    } else {
++        ret = ioctl(fd, FM_IOCTL_TUNE, &parm);
++        if (ret) {
++            LOGE("%s ioctl failed: %s\n", __func__, strerror(errno));
++        }
+     }
+     LOGD("%s, [fd=%d] [freq=%d] [ret=%d]\n", __func__, fd, freq, ret);
+     return ret;
+@@ -203,6 +726,56 @@ int COM_seek(int fd, int *freq, int band, int dir, int lev)
+     int ret = 0;
+     struct fm_seek_parm parm;
+ 
++    if (fd >= 0 && fd == s_fm_sock) {
++        (void)lev;
++        if (freq == NULL) {
++            return -1;
++        }
++        g_stopscan = 0;
++        uint32_t low_khz = 87500, high_khz = 108000;
++        bcm_fm_band_limits(band, &low_khz, &high_khz);
++        if (bcm_fm_write_boundary(fd, high_khz, low_khz) < 0) {
++            (void)bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_CTRL, 0x00);
++            return -1;
++        }
++
++        uint32_t cur_khz = (uint32_t)(*freq) * 100;
++        if (cur_khz < low_khz) cur_khz = low_khz;
++        if (cur_khz > high_khz) cur_khz = high_khz;
++
++        int dir_up = (dir == 1);
++        uint32_t start_khz = dir_up
++                ? ((cur_khz >= high_khz) ? low_khz : (cur_khz + 100))
++                : ((cur_khz <= low_khz) ? high_khz : (cur_khz - 100));
++
++        uint32_t found_khz = 0;
++        int band_limit = 0;
++        if (bcm_fm_hw_search_one(fd, start_khz, dir_up, s_fm_rssi_th, s_fm_snr_th,
++                                 &found_khz, &band_limit) < 0) {
++            (void)bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_CTRL, 0x00);
++            return -1;
++        }
++        if (!g_stopscan && band_limit) {
++            uint32_t wrap_khz = dir_up ? low_khz : high_khz;
++            if (bcm_fm_hw_search_one(fd, wrap_khz, dir_up, s_fm_rssi_th, s_fm_snr_th,
++                                     &found_khz, &band_limit) < 0) {
++                (void)bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_CTRL, 0x00);
++                return -1;
++            }
++        }
++        if (g_stopscan || band_limit) {
++            (void)bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_CTRL, 0x00);
++            return -1;
++        }
++
++        uint32_t freq_100 = (found_khz + 50) / 100;
++        if (freq_100 < low_khz / 100) freq_100 = low_khz / 100;
++        if (freq_100 > high_khz / 100) freq_100 = high_khz / 100;
++        *freq = (int)freq_100;
++        LOGI("BCM2076B1: Seek locked %u kHz (reg=%d)\n", found_khz, *freq);
++        return 0;
++    }
++
+     bzero(&parm, sizeof(struct fm_tune_parm));
+ 
+     parm.band = band;
+@@ -220,27 +793,106 @@ int COM_seek(int fd, int *freq, int band, int dir, int lev)
+     if (ret == 0) {
+         *freq = parm.freq;
+     } else {
+-        LOGW("%s ioctl fallback, emulating seek\n", __func__);
+-        if (dir == 1) {
+-            *freq = (*freq >= 1080) ? 875 : *freq + 1;
+-        } else {
+-            *freq = (*freq <= 875) ? 1080 : *freq - 1;
+-        }
+-        ret = 0;
++        LOGE("%s ioctl failed: %s\n", __func__, strerror(errno));
+     }
+     LOGD("%s, [fd=%d] [ret=%d]\n", __func__, fd, ret);
+     return ret;
+ }
+ 
++int COM_scan(int fd, uint16_t *tbl, int *num, int band, int sort)
++{
++    (void)sort;
++    if (fd < 0 || fd != s_fm_sock || tbl == NULL || num == NULL || *num <= 0) {
++        return -1;
++    }
++    g_stopscan = 0;
++
++    uint32_t low_khz = 87500, high_khz = 108000;
++    bcm_fm_band_limits(band, &low_khz, &high_khz);
++    if (bcm_fm_write_boundary(fd, high_khz, low_khz) < 0 ||
++        bcm_fm_write_reg16(fd, BCM_FM_REG_SCH_STEP, 0x0064) < 0) {
++        (void)bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_CTRL, 0x00);
++        *num = 0;
++        return -1;
++    }
++
++    if (bcm_fm_run_nfe(fd, low_khz, &s_fm_rssi_th) < 0) {
++        (void)bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_CTRL, 0x00);
++        *num = 0;
++        return -1;
++    }
++
++    int max_out = *num;
++    int count = 0;
++    int ret = bcm_fm_run_preset_scan(fd, low_khz, high_khz, s_fm_rssi_th, s_fm_snr_th,
++                                     tbl, &count, max_out);
++    if (ret == 0 && count == 0 && !g_stopscan) {
++        LOGW("BCM2076B1: Preset scan returned 0 hits at rssi_th=%u snr_th=%u; retrying relaxed\n",
++             s_fm_rssi_th, s_fm_snr_th);
++        uint8_t relaxed_rssi = (s_fm_rssi_th < 95) ? 95 : s_fm_rssi_th;
++        uint8_t relaxed_snr = (s_fm_snr_th > 6) ? 6 : s_fm_snr_th;
++        ret = bcm_fm_run_preset_scan(fd, low_khz, high_khz, relaxed_rssi, relaxed_snr,
++                                     tbl, &count, max_out);
++    }
++
++    (void)bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_CTRL, 0x00);
++    if (g_stopscan || ret < 0) {
++        *num = 0;
++        return -1;
++    }
++    *num = count;
++    LOGI("BCM2076B1: Hardware scan complete: %d stations\n", count);
++    return 0;
++}
++
++int COM_stop_scan(int fd)
++{
++    g_stopscan = 1;
++    if (fd >= 0 && fd == s_fm_sock) {
++        (void)bcm_fm_write_reg8(fd, BCM_FM_REG_SEARCH_CTRL, 0x00);
++    }
++    return 0;
++}
++
+ int COM_set_mute(int fd, int mute)
+ {
+     int ret = 0;
+     int tmp = mute;
+ 
+     LOGD("%s, start \n", __func__);
+-    ret = ioctl(fd, FM_IOCTL_MUTE, &tmp);
++    if (fd >= 0 && fd == s_fm_sock) {
++        LOGI("BCM2076B1: Set mute = %d (0xFC15 FM_AUDIO_CTRL0)\n", mute);
++        ret = bcm_fm_write_reg16(fd, BCM_FM_REG_AUDIO_CTRL0, mute ? 0x001E : 0x001C);
++    } else {
++        ret = ioctl(fd, FM_IOCTL_MUTE, &tmp);
++        if (ret) {
++            LOGE("%s ioctl failed: %s\n", __func__, strerror(errno));
++        }
++    }
++    LOGD("%s, [fd=%d] [ret=%d]\n", __func__, fd, ret);
++    return ret;
++}
++
++int COM_set_vol(int fd, int vol)
++{
++    int clamped = (vol < 0) ? 0 : ((vol > 255) ? 255 : vol);
++    s_fm_vol = (uint16_t)clamped;
++
++    if (fd >= 0 && fd == s_fm_sock) {
++        LOGI("BCM2076B1: Set volume = 0x%04x (0xFC15 FM_VOLUME)\n", s_fm_vol);
++        int ret = bcm_fm_write_reg16(fd, BCM_FM_REG_VOLUME, s_fm_vol);
++        if (ret == 0) {
++            uint16_t rb = 0;
++            (void)bcm_fm_read_reg(fd, BCM_FM_REG_VOLUME, 2, &rb);
++            LOGD("BCM2076B1: Readback volume = 0x%04x\n", rb);
++        }
++        return ret;
++    }
++
++    uint32_t tmp = (uint32_t)clamped;
++    int ret = ioctl(fd, FM_IOCTL_SETVOL, &tmp);
+     if (ret) {
+-        ret = 0;
++        LOGE("%s ioctl failed: %s\n", __func__, strerror(errno));
+     }
+     LOGD("%s, [fd=%d] [ret=%d]\n", __func__, fd, ret);
+     return ret;
+@@ -250,10 +902,18 @@ int COM_is_fm_pwrup(int fd, int *pwrup)
+ {
+     int ret = 0;
+ 
++    if (fd >= 0 && fd == s_fm_sock) {
++        uint16_t val = 0;
++        ret = bcm_fm_read_reg(fd, BCM_FM_REG_RDS_SYS, 1, &val);
++        if (ret == 0 && pwrup != NULL) {
++            *pwrup = (val & 0x01) ? 1 : 0;
++        }
++        return ret;
++    }
++
+     ret = ioctl(fd, FM_IOCTL_IS_FM_POWERED_UP, pwrup);
+     if (ret) {
+-        *pwrup = 1;
+-        ret = 0;
++        LOGE("%s ioctl failed: %s\n", __func__, strerror(errno));
+     }
+     LOGD("%s, [fd=%d] [ret=%d]\n", __func__, fd, ret);
+     return ret;
+@@ -280,6 +940,11 @@ int COM_is_rdsrx_support(int fd, int *supt)
+         return ret;
+     }
+ 
++    if (fd == s_fm_sock) {
++        *supt = 1;
++        return 0;
++    }
++
+     ret = ioctl(fd, FM_IOCTL_RDS_SUPPORT, &support);
+     if (ret) {
+         LOGE("FM FM_IOCTL_RDS_SUPPORT fail, errno = %d\n", errno);
+@@ -295,6 +960,10 @@ int COM_is_rdsrx_support(int fd, int *supt)
+ int COM_pre_search(int fd)
+ {
+     fm_s32 ret = 0;
++    g_stopscan = 0;
++    if (fd >= 0 && fd == s_fm_sock) {
++        return bcm_fm_write_reg16(fd, BCM_FM_REG_AUDIO_CTRL0, 0x001E);
++    }
+     ret = ioctl(fd, FM_IOCTL_PRE_SEARCH, 0);
+     LOGD("COM_pre_search:%d\n",ret);
+     return ret;
+@@ -303,6 +972,9 @@ int COM_pre_search(int fd)
+ int COM_restore_search(int fd)
+ {
+     fm_s32 ret = 0;
++    if (fd >= 0 && fd == s_fm_sock) {
++        return bcm_fm_write_reg16(fd, BCM_FM_REG_AUDIO_CTRL0, 0x001C);
++    }
+     ret = ioctl(fd, FM_IOCTL_RESTORE_SEARCH, 0);
+     LOGD("COM_restore_search:%d\n",ret);
+     return ret;
+@@ -312,11 +984,31 @@ int COM_restore_search(int fd)
+ int COM_Soft_Mute_Tune(int fd, fm_softmute_tune_t *para)
+ {
+     fm_s32 ret = 0;
+-    //fm_s32 RSSI = 0, PAMD = 0,MR = 0, ATDC = 0;
+-    //fm_u32 PRX = 0;
+-    //fm_u16 softmuteGainLvl = 0;
+     fm_softmute_tune_t value;
+ 
++    if (fd >= 0 && fd == s_fm_sock) {
++        // para->freq is in 10 kHz units (e.g., 8750 = 87.50 MHz)
++        uint32_t freq_khz = (uint32_t)para->freq * 10;
++        if (bcm_fm_tune_khz(fd, freq_khz) < 0) {
++            return -1;
++        }
++        usleep(110000);
++        uint16_t rssi_raw = 0, snr_raw = 0;
++        if (bcm_fm_read_reg(fd, BCM_FM_REG_RSSI, 1, &rssi_raw) < 0) {
++            return -1;
++        }
++        (void)bcm_fm_read_reg(fd, BCM_FM_REG_SNR, 1, &snr_raw);
++        int atten = 128 - (int)(rssi_raw & 0x7F);
++        int8_t snr = (int8_t)snr_raw;
++        para->valid = (snr >= (int8_t)s_fm_snr_th && atten <= (int)s_fm_rssi_th) ? fm_true : fm_false;
++        para->rssi = (128 - atten) + (int)snr * 4;
++        if (para->valid == fm_true) {
++            LOGI("BCM2076B1: SoftMuteTune %u kHz VALID (RSSI=-%d, SNR=%d, score=%d)\n",
++                 freq_khz, atten, (int)snr, para->rssi);
++        }
++        return 0;
++    }
++
+     value.freq = para->freq;
+     ret = ioctl(fd, FM_IOCTL_SOFT_MUTE_TUNE, &value);
+     if (ret) {
+@@ -384,6 +1076,21 @@ int COM_turn_on_off_rds(int fd, int onoff)
+     uint16_t rds_on = -1;
+ 
+     LOGD("Rdsset start\n");
++    if (fd >= 0 && fd == s_fm_sock) {
++        if (onoff == FMR_RDS_ON) {
++            s_rds.enabled = 1;
++            bcm_fm_rds_reset(1);
++            (void)bcm_fm_write_reg8(fd, BCM_FM_REG_RDS_SYS, 0x03);
++            (void)bcm_fm_write_reg8(fd, BCM_FM_REG_RDS_CTL0, 0x02);
++            (void)bcm_fm_write_reg8(fd, BCM_FM_REG_RDS_WLINE, 0x0C);
++            uint8_t rds_flush[240];
++            (void)bcm_fm_read_buf(fd, BCM_FM_REG_RDS_DATA, 240, rds_flush);
++        } else {
++            s_rds.enabled = 0;
++            (void)bcm_fm_write_reg8(fd, BCM_FM_REG_RDS_SYS, 0x01);
++        }
++        return 0;
++    }
+     if (onoff == FMR_RDS_ON) {
+         rds_on = 1;
+         ret = ioctl(fd, FM_IOCTL_RDS_ONOFF, &rds_on);
+@@ -411,11 +1118,14 @@ int COM_get_chip_id(int fd, int *chipid)
+ 
+     FMR_ASSERT(chipid);
+ 
++    if (fd >= 0 && fd == s_fm_sock) {
++        *chipid = 0x2076;
++        return 0;
++    }
++
+     ret = ioctl(fd, FM_IOCTL_GETCHIPID, &tmp);
+     if (ret) {
+-        LOGI("%s ioctl fallback, reporting BCM2076B1 (0x2076)\n", __func__);
+-        *chipid = 0x2076;
+-        ret = 0;
++        LOGE("%s ioctl failed: %s\n", __func__, strerror(errno));
+     } else {
+         *chipid = (int)tmp;
+     }
+@@ -433,6 +1143,125 @@ int COM_read_rds_data(int fd, RDSData_Struct *rds, uint16_t *rds_status)
+     FMR_ASSERT(rds);
+     FMR_ASSERT(rds_status);
+ 
++    if (fd >= 0 && fd == s_fm_sock) {
++        usleep(200000);
++        if (!s_rds.enabled) {
++            *rds_status = 0;
++            return -ERR_RDS_NO_DATA;
++        }
++        uint8_t raw[240] = {0};
++        if (bcm_fm_read_buf(fd, BCM_FM_REG_RDS_DATA, 240, raw) < 0) {
++            *rds_status = 0;
++            return -ERR_RDS_NO_DATA;
++        }
++        uint16_t ev = 0;
++        for (int i = 0; i + 2 < 240; i += 3) {
++            uint8_t hdr = raw[i];
++            uint8_t b1 = raw[i + 1];
++            uint8_t b2 = raw[i + 2];
++            if (hdr == 0x7C && b1 == 0xFF && b2 == 0xFF) {
++                break;
++            }
++            if (hdr == 0x00 && b1 == 0x00 && b2 == 0x00) {
++                break;
++            }
++            if ((hdr & 0x0C) != 0) {
++                continue; // uncorrectable block error
++            }
++            uint8_t blk_type = (hdr >> 4) & 0x0F;
++            uint16_t word = ((uint16_t)b1 << 8) | (uint16_t)b2;
++            if (blk_type == 0) {
++                s_rds.blk_a = word;
++                s_rds.have_mask = 0x01;
++                if (word != 0 && word != s_rds.pi) {
++                    s_rds.pi = word;
++                    rds->PI = word;
++                    ev |= RDS_EVENT_PI_CODE;
++                }
++            } else if (blk_type == 1 && (s_rds.have_mask & 0x01)) {
++                s_rds.blk_b = word;
++                s_rds.have_mask |= 0x02;
++                rds->PTY = (uint8_t)((word >> 5) & 0x1F);
++            } else if ((blk_type == 2 || blk_type == 4) && (s_rds.have_mask & 0x02)) {
++                s_rds.blk_c = word;
++                s_rds.have_mask |= 0x04;
++            } else if (blk_type == 3 && (s_rds.have_mask & 0x02)) {
++                uint8_t grp = (uint8_t)((s_rds.blk_b >> 12) & 0x0F);
++                uint8_t ver = (uint8_t)((s_rds.blk_b >> 11) & 0x01);
++                if (grp == 0) {
++                    uint8_t seg = (uint8_t)(s_rds.blk_b & 0x03);
++                    char c0 = (char)((word >> 8) & 0xFF);
++                    char c1 = (char)(word & 0xFF);
++                    s_rds.ps_buf[seg * 2] = (c0 >= 0x20 && c0 <= 0x7E) ? (uint8_t)c0 : ' ';
++                    s_rds.ps_buf[seg * 2 + 1] = (c1 >= 0x20 && c1 <= 0x7E) ? (uint8_t)c1 : ' ';
++                    s_rds.ps_mask |= (uint8_t)(1U << seg);
++                    if (s_rds.ps_mask == 0x0F && memcmp(s_rds.ps_buf, s_rds.ps_sent, 8) != 0) {
++                        memcpy(s_rds.ps_sent, s_rds.ps_buf, 8);
++                        memcpy(&rds->PS_Data.PS[3][0], s_rds.ps_buf, 8);
++                        ev |= RDS_EVENT_PROGRAMNAME;
++                    }
++                } else if (grp == 2) {
++                    uint8_t ab = (uint8_t)((s_rds.blk_b >> 4) & 0x01);
++                    uint8_t seg = (uint8_t)(s_rds.blk_b & 0x0F);
++                    if (!s_rds.rt_ab_valid || ab != s_rds.rt_ab) {
++                        s_rds.rt_ab = ab;
++                        s_rds.rt_ab_valid = 1;
++                        s_rds.rt_mask = 0;
++                        s_rds.rt_len = 0;
++                        memset(s_rds.rt_buf, ' ', sizeof(s_rds.rt_buf));
++                    }
++                    if (ver == 0 && (s_rds.have_mask & 0x04)) {
++                        int base = seg * 4;
++                        uint8_t ch[4] = {
++                            (uint8_t)((s_rds.blk_c >> 8) & 0xFF),
++                            (uint8_t)(s_rds.blk_c & 0xFF),
++                            (uint8_t)((word >> 8) & 0xFF),
++                            (uint8_t)(word & 0xFF)
++                        };
++                        for (int k = 0; k < 4 && (base + k) < 64; k++) {
++                            if (ch[k] == 0x0D) {
++                                s_rds.rt_len = (uint8_t)(base + k);
++                                break;
++                            }
++                            s_rds.rt_buf[base + k] = (ch[k] >= 0x20 && ch[k] <= 0x7E) ? ch[k] : ' ';
++                            if ((uint8_t)(base + k + 1) > s_rds.rt_len) {
++                                s_rds.rt_len = (uint8_t)(base + k + 1);
++                            }
++                        }
++                        s_rds.rt_mask |= (uint16_t)(1U << seg);
++                    } else if (ver == 1) {
++                        int base = seg * 2;
++                        uint8_t ch[2] = {
++                            (uint8_t)((word >> 8) & 0xFF),
++                            (uint8_t)(word & 0xFF)
++                        };
++                        for (int k = 0; k < 2 && (base + k) < 32; k++) {
++                            if (ch[k] == 0x0D) {
++                                s_rds.rt_len = (uint8_t)(base + k);
++                                break;
++                            }
++                            s_rds.rt_buf[base + k] = (ch[k] >= 0x20 && ch[k] <= 0x7E) ? ch[k] : ' ';
++                            if ((uint8_t)(base + k + 1) > s_rds.rt_len) {
++                                s_rds.rt_len = (uint8_t)(base + k + 1);
++                            }
++                        }
++                        s_rds.rt_mask |= (uint16_t)(1U << seg);
++                    }
++                    if (s_rds.rt_len > 0 && memcmp(s_rds.rt_buf, s_rds.rt_sent, s_rds.rt_len) != 0) {
++                        memcpy(s_rds.rt_sent, s_rds.rt_buf, s_rds.rt_len);
++                        memcpy(&rds->RT_Data.TextData[3][0], s_rds.rt_buf, s_rds.rt_len);
++                        rds->RT_Data.TextLength = s_rds.rt_len;
++                        ev |= RDS_EVENT_LAST_RADIOTEXT;
++                    }
++                }
++                s_rds.have_mask = 0;
++            }
++        }
++        rds->event_status = ev;
++        *rds_status = ev;
++        return (ev != 0) ? 0 : -ERR_RDS_NO_DATA;
++    }
++
+     if (read(fd, rds, sizeof(RDSData_Struct)) == sizeof(RDSData_Struct)) {
+         event_status = rds->event_status;
+         //memcpy(tmp_ps, &rds->PS_Data.PS[3][0], 8);
+@@ -525,6 +1354,15 @@ int COM_ana_switch(int fd, int antenna)
+ {
+     int ret = 0;
+ 
++    LOGI("%s: antenna=%d\n", __func__, antenna);
++    if (fd >= 0 && fd == s_fm_sock) {
++        if (antenna == FM_LONG_ANA) {
++            return 0;
++        }
++        LOGI("%s: short antenna (no headset) not supported\n", __func__);
++        return -ERR_UNSUPT_SHORTANA;
++    }
++
+     ret = ioctl(fd, FM_IOCTL_ANA_SWITCH, &antenna);
+     if (ret < 0) {
+         LOGE("%s: fail, ret = %d\n", __func__, ret);
+@@ -565,6 +1403,10 @@ int COM_desense_check(int fd, int freq, int rssi)
+     int ret = 0;
+     fm_desense_check_t parm;
+ 
++    if (fd >= 0 && fd == s_fm_sock) {
++        return 0;
++    }
++
+     parm.freq = freq;
+     parm.rssi = rssi;
+     ret = ioctl(fd, FM_IOCTL_DESENSE_CHECK, &parm);
+@@ -584,8 +1426,12 @@ void FM_interface_init(struct fm_cbk_tbl *cbk_tbl)
+     cbk_tbl->close_dev = COM_close_dev;
+     cbk_tbl->pwr_up = COM_pwr_up;
+     cbk_tbl->pwr_down = COM_pwr_down;
++    cbk_tbl->seek = COM_seek;
++    cbk_tbl->scan = COM_scan;
++    cbk_tbl->stop_scan = COM_stop_scan;
+     cbk_tbl->tune = COM_tune;
+     cbk_tbl->set_mute = COM_set_mute;
++    cbk_tbl->set_vol = COM_set_vol;
+     cbk_tbl->is_rdsrx_support = COM_is_rdsrx_support;
+     cbk_tbl->turn_on_off_rds = COM_turn_on_off_rds;
+     cbk_tbl->get_chip_id = COM_get_chip_id;
+diff --git a/jni/fmr/fmr.h b/jni/fmr/fmr.h
+index 9c2ca6f..4161958 100644
+--- a/jni/fmr/fmr.h
++++ b/jni/fmr/fmr.h
+@@ -106,6 +106,7 @@ struct fm_cbk_tbl {
+     int (*stop_scan)(int fd);
+     int (*tune)(int fd, int freq, int band);
+     int (*set_mute)(int fd, int mute);
++    int (*set_vol)(int fd, int vol);
+     int (*is_rdsrx_support)(int fd, int *supt);
+     int (*turn_on_off_rds)(int fd, int onoff);
+     int (*get_chip_id)(int fd, int *chipid);
+@@ -194,6 +195,7 @@ int FMR_scan(int idx, uint16_t *tbl, int *num);
+ int FMR_stop_scan(int idx);
+ int FMR_tune(int idx, int freq);
+ int FMR_set_mute(int idx, int mute);
++int FMR_set_vol(int idx, int vol);
+ int FMR_is_rdsrx_support(int idx, int *supt);
+ int FMR_turn_on_off_rds(int idx, int onoff);
+ int FMR_get_chip_id(int idx, int *chipid);
+@@ -213,11 +215,13 @@ int COM_close_dev(int fd);
+ int COM_pwr_up(int fd, int band, int freq);
+ int COM_pwr_down(int fd, int type);
+ int COM_seek(int fd, int *freq, int band, int dir, int lev);
++int COM_scan(int fd, uint16_t *tbl, int *num, int band, int sort);
+ int COM_Soft_Mute_Tune(int fd, fm_softmute_tune_t *para);
+ 
+ int COM_stop_scan(int fd);
+ int COM_tune(int fd, int freq, int band);
+ int COM_set_mute(int fd, int mute);
++int COM_set_vol(int fd, int vol);
+ int COM_is_rdsrx_support(int fd, int *supt);
+ int COM_turn_on_off_rds(int fd, int onoff);
+ int COM_get_chip_id(int fd, int *chipid);
+diff --git a/jni/fmr/fmr_core.cpp b/jni/fmr/fmr_core.cpp
+index 1c831cf..9102676 100644
+--- a/jni/fmr/fmr_core.cpp
++++ b/jni/fmr/fmr_core.cpp
+@@ -60,10 +60,13 @@ int FMR_get_cfgs(int idx)
+     if (FMR_cust_hdler(idx) == NULL) {
+         LOGI("%s: %s not found, using open-source BCM2076B1 defaults\n", __FUNCTION__, CUST_LIB_NAME);
+         pfmr_data[idx]->cfg_data.chip = 0x2076;
++        pfmr_data[idx]->cfg_data.band = FM_BAND_UE;
+         pfmr_data[idx]->cfg_data.low_band = 875;
+         pfmr_data[idx]->cfg_data.high_band = 1080;
+         pfmr_data[idx]->cfg_data.seek_space = 1;
+-        pfmr_data[idx]->cfg_data.max_scan_num = 30;
++        pfmr_data[idx]->cfg_data.max_scan_num = 60;
++        pfmr_data[idx]->cfg_data.scan_sort = FM_SCAN_SORT_NON;
++        pfmr_data[idx]->cfg_data.fake_chan = NULL;
+         ret = 0;
+     } else {
+         *(void **) (&FMR_get_cfg(idx)) = dlsym(FMR_cust_hdler(idx), "CUST_get_cfg");
+@@ -287,6 +290,10 @@ fm_bool FMR_SevereDensense(fm_u16 ChannelNo, fm_s32 RSSI)
+     fm_s32 i = 0, j = 0;
+     struct fm_fake_channel_t *chan_info = fmr_data.cfg_data.fake_chan;
+ 
++    if (chan_info == NULL || chan_info->chan == NULL) {
++        return fm_false;
++    }
++
+     ChannelNo /= 10;
+ 
+     for (i=0; i<chan_info->size; i++) {
+@@ -528,6 +535,18 @@ int FMR_seek(int idx, int start_freq, int dir, int *ret_freq)
+     fmr_data.scan_stop = fm_false;
+     LOGD("seek start freq %d band_channel_no=[%d], seek_space=%d band[%d - %d] dir=%d\n", start_freq, band_channel_no,seek_space,min_freq,max_freq,dir);
+ 
++    if (FMR_cbk_tbl(idx).seek != NULL) {
++        int freq_100 = (start_freq + 5) / 10;
++        ret = FMR_cbk_tbl(idx).seek(FMR_fd(idx), &freq_100, fmr_data.cfg_data.band, dir, fmr_data.cfg_data.seek_lev);
++        if (ret == 0) {
++            *ret_freq = freq_100 * 10;
++            fmr_data.cur_freq = (uint16_t)freq_100;
++        } else {
++            *ret_freq = start_freq;
++        }
++        return ret;
++    }
++
+     ret = FMR_seek_Channel(idx, start_freq, min_freq, max_freq, band_channel_no, seek_space, dir, ret_freq, &rssi);
+ 
+     return ret;
+@@ -551,6 +570,20 @@ int FMR_set_mute(int idx, int mute)
+     return ret;
+ }
+ 
++int FMR_set_vol(int idx, int vol)
++{
++    int ret = 0;
++
++    FMR_ASSERT(FMR_cbk_tbl(idx).set_vol);
++
++    ret = FMR_cbk_tbl(idx).set_vol(FMR_fd(idx), vol);
++    if (ret) {
++        LOGE("%s failed, %s\n", __func__, FMR_strerr());
++    }
++    LOGD("%s, [vol=%d] [ret=%d]\n", __func__, vol, ret);
++    return ret;
++}
++
+ int FMR_is_rdsrx_support(int idx, int *supt)
+ {
+     int ret = 0;
+@@ -746,6 +779,20 @@ int FMR_scan(int idx, uint16_t *scan_tbl, int *max_cnt)
+     fm_u16 Start_Freq = 8750;
+     fm_u8 NF_Space = 41;
+ 
++    if (FMR_cbk_tbl(idx).scan != NULL) {
++        ret = FMR_cbk_tbl(idx).scan(FMR_fd(idx), scan_tbl, max_cnt,
++                                    fmr_data.cfg_data.band, fmr_data.cfg_data.scan_sort);
++        if (ret < 0 || *max_cnt <= 0) {
++            FMR_Restore_Search(idx);
++            if (fmr_data.scan_stop == fm_true) {
++                FMR_tune(idx, fmr_data.cur_freq);
++            }
++            *max_cnt = 0;
++            return -1;
++        }
++        return 0;
++    }
++
+     //FM radio seek space,5:50KHZ; 1:100KHZ; 2:200KHZ
+     if (fmr_data.cfg_data.seek_space == 5) {
+         seek_space = 5;
+@@ -776,6 +823,9 @@ int FMR_scan(int idx, uint16_t *scan_tbl, int *max_cnt)
+ int FMR_stop_scan(int idx)
+ {
+     fmr_data.scan_stop = fm_true;
++    if (FMR_cbk_tbl(idx).stop_scan != NULL) {
++        return FMR_cbk_tbl(idx).stop_scan(FMR_fd(idx));
++    }
+     return 0;
+ }
+ 
+diff --git a/jni/fmr/libfm_jni.cpp b/jni/fmr/libfm_jni.cpp
+index a906887..a6df5e3 100644
+--- a/jni/fmr/libfm_jni.cpp
++++ b/jni/fmr/libfm_jni.cpp
+@@ -51,7 +51,7 @@ jboolean powerUp(JNIEnv *env, jobject thiz, jfloat freq)
+     int tmp_freq;
+ 
+     LOGI("%s, [freq=%d]\n", __func__, (int)freq);
+-    tmp_freq = (int)(freq * 10);        //Eg, 87.5 * 10 --> 875
++    tmp_freq = (int)(freq * 10.0f + 0.5f); //Eg, 87.5 * 10 --> 875
+     ret = FMR_pwr_up(g_idx, tmp_freq);
+ 
+     LOGD("%s, [ret=%d]\n", __func__, ret);
+@@ -73,7 +73,7 @@ jboolean tune(JNIEnv *env, jobject thiz, jfloat freq)
+     int ret = 0;
+     int tmp_freq;
+ 
+-    tmp_freq = (int)(freq * 10);        //Eg, 87.5 * 10 --> 875
++    tmp_freq = (int)(freq * 10.0f + 0.5f); //Eg, 87.5 * 10 --> 875
+     ret = FMR_tune(g_idx, tmp_freq);
+ 
+     LOGD("%s, [ret=%d]\n", __func__, ret);
+@@ -87,7 +87,7 @@ jfloat seek(JNIEnv *env, jobject thiz, jfloat freq, jboolean isUp) //jboolean is
+     int ret_freq;
+     float val;
+ 
+-    tmp_freq = (int)(freq * 100);       //Eg, 87.55 * 100 --> 8755
++    tmp_freq = (int)(freq * 100.0f + 0.5f); //Eg, 87.55 * 100 --> 8755
+     ret = FMR_set_mute(g_idx, 1);
+     if (ret) {
+         LOGE("%s, error, [ret=%d]\n", __func__, ret);
+@@ -268,6 +268,18 @@ jint setMute(JNIEnv *env, jobject thiz, jboolean mute)
+     return ret?JNI_FALSE:JNI_TRUE;
+ }
+ 
++jint setVolume(JNIEnv *env, jobject thiz, jint vol)
++{
++    int ret = 0;
++
++    ret = FMR_set_vol(g_idx, (int)vol);
++    if (ret) {
++        LOGE("%s, error, [ret=%d]\n", __func__, ret);
++    }
++    LOGD("%s, [vol=%d] [ret=%d]\n", __func__, (int)vol, ret);
++    return ret?JNI_FALSE:JNI_TRUE;
++}
++
+ /******************************************
+  * Inquiry if RDS is support in driver.
+  * Parameter:
+@@ -348,6 +360,7 @@ static JNINativeMethod methodsRx[] = {
+     {"getLrText", "()[B", (void*)getLrText}, //13
+     {"activeAf",  "()S", (void*)activeAf},   //14
+     {"setMute",	"(Z)I", (void*)setMute},  //15
++    {"setVolume", "(I)I", (void*)setVolume},
+     {"isRdsSupport",	"()I", (void*)isRdsSupport},  //16
+     {"switchAntenna", "(I)I", (void*)switchAntenna}, //17
+ };
+diff --git a/src/com/android/fmradio/FmListener.java b/src/com/android/fmradio/FmListener.java
+index e060c52..54602ac 100644
+--- a/src/com/android/fmradio/FmListener.java
++++ b/src/com/android/fmradio/FmListener.java
+@@ -106,6 +106,7 @@ public interface FmListener {
+     int MSGID_AUDIOFOCUS_CHANGED = 30;
+ 
+     int NOT_AUDIO_FOCUS = 33;
++    int MSGID_SET_VOLUME = 34;
+ 
+     // For refresh time
+     int MSGID_REFRESH = 101;
+diff --git a/src/com/android/fmradio/FmNative.java b/src/com/android/fmradio/FmNative.java
+index da8cbce..728b5bf 100644
+--- a/src/com/android/fmradio/FmNative.java
++++ b/src/com/android/fmradio/FmNative.java
+@@ -136,6 +136,15 @@ public class FmNative {
+      */
+     static native int setMute(boolean mute);
+ 
++    /**
++     * Set FM chip output volume
++     *
++     * @param vol volume (0..255)
++     *
++     * @return (1, success; 0, failed)
++     */
++    static native int setVolume(int vol);
++
+     /**
+      * Inquiry if RDS is support in driver
+      *
+diff --git a/src/com/android/fmradio/FmService.java b/src/com/android/fmradio/FmService.java
+index 3323fb0..a65396e 100644
+--- a/src/com/android/fmradio/FmService.java
++++ b/src/com/android/fmradio/FmService.java
+@@ -80,6 +80,8 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+     private static final String FM_SEEK_NEXT = "fmradio.seek.next";
+     private static final String FM_TURN_OFF = "fmradio.turnoff";
+     private static final String CMDPAUSE = "pause";
++    private static final String VOLUME_CHANGED_ACTION = "android.media.VOLUME_CHANGED_ACTION";
++    private static final String EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE";
+ 
+     // HandlerThread Keys
+     private static final String FM_FREQUENCY = "frequency";
+@@ -249,7 +251,12 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+             Log.d(TAG, "onReceive, action = " + action + " / command = " + command);
+             // other app want FM stop, stop FM
+ 
+-            if (CMDPAUSE.equals(command)) {
++            if (VOLUME_CHANGED_ACTION.equals(action)) {
++                int streamType = intent.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1);
++                if (streamType == AudioManager.STREAM_MUSIC && mPowerStatus == POWER_UP) {
++                    setVolumeAsync();
++                }
++            } else if (CMDPAUSE.equals(command)) {
+                 // need remove all messages, make power down will be execute
+                 mFmServiceHandler.removeCallbacksAndMessages(null);
+                 Log.d(TAG, "Stopping FM playback");
+@@ -370,6 +377,9 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+         mForcedUseForMedia = isSpeaker ? AudioSystem.FORCE_SPEAKER : AudioSystem.FORCE_NONE;
+         AudioSystem.setForceUse(FOR_PROPRIETARY, mForcedUseForMedia);
+         mIsSpeakerUsed = isSpeaker;
++        if (mPowerStatus == POWER_UP && mIsAudioFocusHeld && isHeadSetIn()) {
++            mAudioManager.setParameters(isSpeaker ? "fm_route=fm_speaker;route-fm=speaker" : "fm_route=fm_headset;route-fm=headset");
++        }
+     }
+ 
+     /**
+@@ -401,13 +411,33 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+        // need to create new audio record and audio play back track,
+        // because input/output device may be changed.
+        if (mAudioRecord != null) {
+-           mAudioRecord.stop();
+-           mAudioRecord.release();
++           try {
++               if (mAudioRecord.getState() == AudioRecord.STATE_INITIALIZED) {
++                   mAudioRecord.stop();
++               }
++           } catch (Exception e) {
++               Log.w(TAG, "mAudioRecord stop exception: " + e);
++           }
++           try {
++               mAudioRecord.release();
++           } catch (Exception e) {
++               Log.w(TAG, "mAudioRecord release exception: " + e);
++           }
+            mAudioRecord = null;
+        }
+        if (mAudioTrack != null) {
+-           mAudioTrack.stop();
+-           mAudioTrack.release();
++           try {
++               if (mAudioTrack.getState() == AudioTrack.STATE_INITIALIZED) {
++                   mAudioTrack.stop();
++               }
++           } catch (Exception e) {
++               Log.w(TAG, "mAudioTrack stop exception: " + e);
++           }
++           try {
++               mAudioTrack.release();
++           } catch (Exception e) {
++               Log.w(TAG, "mAudioTrack release exception: " + e);
++           }
+            mAudioTrack = null;
+        }
+        initAudioRecordSink();
+@@ -424,7 +454,13 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+         mIsRender = false;
+         // HACK: Set volume to 0 to squelch any output between the call to
+         // stopRender and the render thread calling AudioTrack.stop
+-        mAudioTrack.setVolume(0.0f);
++        if (mAudioTrack != null && mAudioTrack.getState() == AudioTrack.STATE_INITIALIZED) {
++            try {
++                mAudioTrack.setVolume(0.0f);
++            } catch (Exception e) {
++                Log.w(TAG, "mAudioTrack setVolume exception: " + e);
++            }
++        }
+     }
+ 
+     private synchronized void createRenderThread() {
+@@ -435,13 +471,15 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+     }
+ 
+     private synchronized void exitRenderThread() {
+-        mRenderThread.interrupt();
+-        try {
+-            mRenderThread.join();
+-        } catch (InterruptedException ie) {
+-            Log.e(TAG, "Failed to join render thread");
++        if (mRenderThread != null) {
++            mRenderThread.interrupt();
++            try {
++                mRenderThread.join();
++            } catch (InterruptedException ie) {
++                Log.e(TAG, "Failed to join render thread");
++            }
++            mRenderThread = null;
+         }
+-        mRenderThread = null;
+     }
+ 
+     private Thread mRenderThread = null;
+@@ -462,7 +500,8 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+     }
+ 
+     private void startAudioTrack() {
+-        if (mAudioTrack.getPlayState() == AudioTrack.PLAYSTATE_STOPPED) {
++        if (mAudioTrack != null && mAudioTrack.getState() == AudioTrack.STATE_INITIALIZED
++                && mAudioTrack.getPlayState() == AudioTrack.PLAYSTATE_STOPPED) {
+             ArrayList<AudioPatch> patches = new ArrayList<AudioPatch>();
+             mAudioManager.listAudioPatches(patches);
+             mAudioTrack.play();
+@@ -470,7 +509,8 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+     }
+ 
+     private void stopAudioTrack() {
+-        if (mAudioTrack.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
++        if (mAudioTrack != null && mAudioTrack.getState() == AudioTrack.STATE_INITIALIZED
++                && mAudioTrack.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
+             mAudioTrack.stop();
+         }
+     }
+@@ -706,6 +746,7 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+         setMute(true);
+         setRds(false);
+         enableFmAudio(false);
++        mAudioManager.setParameters("fm_route=disabled;route-fm=off");
+ 
+         if (!FmNative.powerDown(0)) {
+ 
+@@ -997,6 +1038,32 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+         return iRet;
+     }
+ 
++    /**
++     * Schedule an update of FM hardware volume from STREAM_MUSIC.
++     */
++    public void setVolumeAsync() {
++        mFmServiceHandler.removeMessages(FmListener.MSGID_SET_VOLUME);
++        mFmServiceHandler.sendEmptyMessage(FmListener.MSGID_SET_VOLUME);
++    }
++
++    private void applyFmVolumeFromStream() {
++        if (mPowerStatus != POWER_UP || mAudioManager == null) {
++            return;
++        }
++        int cur = mAudioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
++        int max = mAudioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
++        int bcmVol = 0;
++        if (cur > 0 && max > 0) {
++            if (max == 1 || cur >= max) {
++                bcmVol = 255;
++            } else {
++                bcmVol = 16 + ((255 - 16) * (cur - 1)) / (max - 1);
++            }
++        }
++        Log.d(TAG, "applyFmVolumeFromStream: stream=" + cur + "/" + max + " -> bcmVol=" + bcmVol);
++        FmNative.setVolume(bcmVol);
++    }
++
+     /**
+      * Check the latest status is mute or not
+      *
+@@ -1124,6 +1191,9 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+             return;
+         }
+ 
++        if (mAudioRecord == null) {
++            initAudioRecordSink();
++        }
+         if (mFmRecorder == null) {
+             mFmRecorder = new FmRecorder(mAudioRecord.getFormat());
+             mFmRecorder.registerRecorderStateListener(FmService.this);
+@@ -1277,6 +1347,11 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+         super.onCreate();
+         mContext = getApplicationContext();
+         mAudioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
++        if (mAudioManager != null && mAudioManager.isWiredHeadsetOn()) {
++            mValueHeadSetPlug = 0;
++        } else {
++            mValueHeadSetPlug = 1;
++        }
+         mActivityManager = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+         PowerManager powerManager = (PowerManager) getSystemService(Context.POWER_SERVICE);
+         mWakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, TAG);
+@@ -1294,9 +1369,6 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+         openDevice();
+         // set speaker to default status, avoid setting->clear data.
+         setForceUse(mIsSpeakerUsed);
+-
+-        initAudioRecordSink();
+-        createRenderThread();
+     }
+ 
+     private void registerAudioPortUpdateListener() {
+@@ -1352,11 +1424,22 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+             AudioDevicePortConfig sourceConfig = (AudioDevicePortConfig) mAudioSource
+                     .activeConfig();
+             AudioDevicePortConfig sinkConfig = (AudioDevicePortConfig) mAudioSink.activeConfig();
++            if (sourceConfig == null) {
++                sourceConfig = mAudioSource.buildConfig(48000, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT, null);
++            }
++            if (sinkConfig == null) {
++                sinkConfig = mAudioSink.buildConfig(48000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT, null);
++            }
+             AudioPatch[] audioPatchArray = new AudioPatch[] {null};
+-            status = mAudioManager.createAudioPatch(audioPatchArray,
+-                    new AudioPortConfig[] {sourceConfig},
+-                    new AudioPortConfig[] {sinkConfig});
+-            mAudioPatch = audioPatchArray[0];
++            try {
++                status = mAudioManager.createAudioPatch(audioPatchArray,
++                        new AudioPortConfig[] {sourceConfig},
++                        new AudioPortConfig[] {sinkConfig});
++                mAudioPatch = audioPatchArray[0];
++            } catch (Exception e) {
++                Log.e(TAG, "createAudioPatch caught exception: " + e.getMessage());
++                status = AudioManager.ERROR;
++            }
+         }
+         return status;
+     }
+@@ -1448,6 +1531,7 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+         filter.addAction(Intent.ACTION_SCREEN_ON);
+         filter.addAction(Intent.ACTION_SCREEN_OFF);
+         filter.addAction(Intent.ACTION_HEADSET_PLUG);
++        filter.addAction(VOLUME_CHANGED_ACTION);
+         mBroadcastReceiver = new FmServiceBroadcastReceiver();
+         registerReceiver(mBroadcastReceiver, filter);
+     }
+@@ -1687,9 +1771,12 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+                 return;
+             }
+ 
+-            startAudioTrack();
+-            startPatchOrRender();
++            mAudioManager.setParameters(mIsSpeakerUsed
++                    ? "fm_route=fm_speaker;route-fm=speaker"
++                    : "fm_route=fm_headset;route-fm=headset");
++            applyFmVolumeFromStream();
+         } else {
++            mAudioManager.setParameters("fm_route=disabled;route-fm=off");
+             releaseAudioPatch();
+             stopRender();
+         }
+@@ -1779,7 +1866,7 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+      * Show notification
+      */
+     private void showPlayingNotification() {
+-        if (isActivityForeground() || mIsScanning
++        if (mIsScanning
+                 || (getRecorderState() == FmRecorder.STATE_RECORDING)) {
+             return;
+         }
+@@ -2526,7 +2613,29 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+                     } else {
+                         result = updateStations(stations);
+                         scanTuneStation = result[0];
+-                        tuneStation(FmUtils.computeFrequency(mCurrentStation));
++                        if (stations != null && stations.length > 0) {
++                            boolean currentValid = false;
++                            int firstValid = -1;
++                            for (int s : stations) {
++                                if (FmUtils.isValidStation(s)) {
++                                    if (firstValid < 0) {
++                                        firstValid = s;
++                                    }
++                                    if (s == mCurrentStation) {
++                                        currentValid = true;
++                                    }
++                                }
++                            }
++                            if (!currentValid && firstValid > 0) {
++                                mCurrentStation = firstValid;
++                                FmStation.setCurrentStation(mContext, mCurrentStation);
++                            }
++                        }
++                        float freqToPlay = FmUtils.computeFrequency(mCurrentStation);
++                        tuneStation(freqToPlay);
++                        if (mIsAudioFocusHeld) {
++                            playFrequency(freqToPlay);
++                        }
+                     }
+ 
+                     /*
+@@ -2565,6 +2674,10 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+                     setMute(bundle.getBoolean(OPTION));
+                     break;
+ 
++                case FmListener.MSGID_SET_VOLUME:
++                    applyFmVolumeFromStream();
++                    break;
++
+                 case FmListener.MSGID_ACTIVE_AF_FINISHED:
+                     activeAf();
+                     break;
+diff --git a/src/com/android/fmradio/FmUtils.java b/src/com/android/fmradio/FmUtils.java
+index b6219fd..70d20c4 100644
+--- a/src/com/android/fmradio/FmUtils.java
++++ b/src/com/android/fmradio/FmUtils.java
+@@ -117,7 +117,7 @@ public class FmUtils {
+      * @return station The result value
+      */
+     public static int computeStation(float frequency) {
+-        return (int) (frequency * CONVERT_RATE);
++        return Math.round(frequency * CONVERT_RATE);
+     }
+ 
+     /**

@@ -1,0 +1,97 @@
+diff --git a/libril/ril_commands.h b/libril/ril_commands.h
+index 94c2a26..5fea807 100644
+--- a/libril/ril_commands.h
++++ b/libril/ril_commands.h
+@@ -52,7 +52,7 @@
+     {RIL_REQUEST_QUERY_CALL_WAITING, radio::getCallWaitingResponse},
+     {RIL_REQUEST_SET_CALL_WAITING, radio::setCallWaitingResponse},
+     {RIL_REQUEST_SMS_ACKNOWLEDGE, radio::acknowledgeLastIncomingGsmSmsResponse},
+-    {RIL_REQUEST_GET_IMEI, NULL},
++    {RIL_REQUEST_GET_IMEI, radio::getDeviceIdentityResponse},
+     {RIL_REQUEST_GET_IMEISV, NULL},
+     {RIL_REQUEST_ANSWER, radio::acceptCallResponse},
+     {RIL_REQUEST_DEACTIVATE_DATA_CALL, radio::deactivateDataCallResponse},
+diff --git a/libril/ril_service.cpp b/libril/ril_service.cpp
+index 466d141..19fcf51 100755
+--- a/libril/ril_service.cpp
++++ b/libril/ril_service.cpp
+@@ -32,6 +32,7 @@
+ #include <hidl/HidlTransportSupport.h>
+ #include <utils/SystemClock.h>
+ #include <inttypes.h>
++#include <cutils/properties.h>
+ 
+ #define INVALID_HEX_CHAR 16
+ 
+@@ -1933,7 +1934,7 @@ Return<void> RadioImpl::getDeviceIdentity(int32_t serial) {
+ #if VDBG
+     RLOGD("getDeviceIdentity: serial %d", serial);
+ #endif
+-    dispatchVoid(serial, mSlotId, RIL_REQUEST_DEVICE_IDENTITY);
++    dispatchVoid(serial, mSlotId, RIL_REQUEST_GET_IMEI);
+     return Void();
+ }
+ 
+@@ -5672,23 +5673,46 @@ int radio::getDeviceIdentityResponse(int slotId,
+ 
+         int numStrings = responseLen / sizeof(char *);
+         hidl_string emptyString;
+-        if (response == NULL || numStrings != 4) {
+-            RLOGE("getDeviceIdentityResponse Invalid response: NULL");
+-            if (e == RIL_E_SUCCESS) responseInfo.error = RadioError::INVALID_RESPONSE;
+-            Return<void> retStatus
+-                    = radioService[slotId]->mRadioResponse->getDeviceIdentityResponse(responseInfo,
+-                    emptyString, emptyString, emptyString, emptyString);
+-            radioService[slotId]->checkReturnStatus(retStatus);
+-        } else {
+-            char **resp = (char **) response;
+-            Return<void> retStatus
+-                    = radioService[slotId]->mRadioResponse->getDeviceIdentityResponse(responseInfo,
+-                    convertCharPtrToHidlString(resp[0]),
+-                    convertCharPtrToHidlString(resp[1]),
+-                    convertCharPtrToHidlString(resp[2]),
+-                    convertCharPtrToHidlString(resp[3]));
+-            radioService[slotId]->checkReturnStatus(retStatus);
++        char *imei = NULL;
++        char *imeisv = NULL;
++        char *esn = NULL;
++        char *meid = NULL;
++
++        if (response != NULL) {
++            if (numStrings >= 4) {
++                char **resp = (char **) response;
++                imei = resp[0];
++                imeisv = resp[1];
++                esn = resp[2];
++                meid = resp[3];
++            } else {
++                imei = (char *) response;
++            }
+         }
++
++        char propImei[PROPERTY_VALUE_MAX] = {0};
++        if (imei == NULL || imei[0] == 0) {
++            if (slotId == 1) {
++                property_get("persist.radio.device.imei2", propImei, "");
++            }
++            if (propImei[0] == 0) {
++                property_get("persist.radio.device.imei", propImei, "");
++            }
++            if (propImei[0] != 0) {
++                imei = propImei;
++                responseInfo.error = RadioError::NONE;
++            }
++        }
++
++        RLOGI("getDeviceIdentityResponse: slotId=%d, imei=%s", slotId, imei ? imei : "NULL");
++
++        Return<void> retStatus
++                = radioService[slotId]->mRadioResponse->getDeviceIdentityResponse(responseInfo,
++                convertCharPtrToHidlString(imei),
++                convertCharPtrToHidlString(imeisv),
++                convertCharPtrToHidlString(esn),
++                convertCharPtrToHidlString(meid));
++        radioService[slotId]->checkReturnStatus(retStatus);
+     } else {
+         RLOGE("getDeviceIdentityResponse: radioService[%d]->mRadioResponse == NULL",
+                 slotId);

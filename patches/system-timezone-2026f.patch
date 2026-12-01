@@ -1,0 +1,13 @@
+diff --git a/input_data/android/countryzones.txt b/input_data/android/countryzones.txt
+index 95b1029..8a68a10 100644
+--- a/input_data/android/countryzones.txt
++++ b/input_data/android/countryzones.txt
+@@ -25,7 +25,7 @@
+ # a time zone for an Android device.
+ 
+ # ianaVersion: The version of the IANA rules this file matches.
+-ianaVersion:"2026e"
++ianaVersion:"2026f"
+ 
+ # countries:
+ #

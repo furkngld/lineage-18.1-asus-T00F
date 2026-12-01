@@ -1,0 +1,106 @@
+diff --git a/Android.bp b/Android.bp
+index ae0567e..a060de9 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -177,8 +177,9 @@ cc_library_static {
+         x86: {
+             cflags: [
+                 "-DX86",
+-                "-msse4.2",
+-                "-DDEFAULT_ARCH=D_ARCH_X86_SSE42",
++                "-DDISABLE_SSE42",
++                "-mssse3",
++                "-DDEFAULT_ARCH=D_ARCH_X86_SSSE3",
+             ],
+ 
+             local_include_dirs: [
+@@ -188,7 +189,6 @@ cc_library_static {
+ 
+             srcs: [
+                 "decoder/x86/ih264d_function_selector.c",
+-                "decoder/x86/ih264d_function_selector_sse42.c",
+                 "decoder/x86/ih264d_function_selector_ssse3.c",
+                 "common/x86/ih264_inter_pred_filters_ssse3.c",
+                 "common/x86/ih264_deblk_luma_ssse3.c",
+@@ -199,9 +199,6 @@ cc_library_static {
+                 "common/x86/ih264_iquant_itrans_recon_ssse3.c",
+                 "common/x86/ih264_luma_intra_pred_filters_ssse3.c",
+                 "common/x86/ih264_chroma_intra_pred_filters_ssse3.c",
+-                "common/x86/ih264_iquant_itrans_recon_sse42.c",
+-                "common/x86/ih264_weighted_pred_sse42.c",
+-                "common/x86/ih264_ihadamard_scaling_sse42.c",
+             ],
+         },
+ 
+@@ -448,7 +445,8 @@ cc_library_static {
+         x86: {
+             cflags: [
+                 "-DX86",
+-                "-msse4.2",
++                "-DDISABLE_SSE42",
++                "-mssse3",
+             ],
+ 
+             local_include_dirs: [
+@@ -458,7 +456,6 @@ cc_library_static {
+ 
+             srcs: [
+                 "encoder/x86/ih264e_function_selector.c",
+-                "encoder/x86/ih264e_function_selector_sse42.c",
+                 "encoder/x86/ih264e_function_selector_ssse3.c",
+                 "common/x86/ih264_iquant_itrans_recon_ssse3.c",
+                 "common/x86/ih264_iquant_itrans_recon_dc_ssse3.c",
+@@ -470,13 +467,8 @@ cc_library_static {
+                 "common/x86/ih264_chroma_intra_pred_filters_ssse3.c",
+                 "common/x86/ih264_deblk_chroma_ssse3.c",
+                 "common/x86/ih264_deblk_luma_ssse3.c",
+-                "common/x86/ih264_iquant_itrans_recon_sse42.c",
+-                "common/x86/ih264_ihadamard_scaling_sse42.c",
+-                "common/x86/ih264_resi_trans_quant_sse42.c",
+-                "common/x86/ih264_weighted_pred_sse42.c",
+                 "encoder/x86/ih264e_half_pel_ssse3.c",
+                 "encoder/x86/ih264e_intra_modes_eval_ssse3.c",
+-                "encoder/x86/ime_distortion_metrics_sse42.c",
+             ],
+         },
+ 
+diff --git a/decoder/x86/ih264d_function_selector.c b/decoder/x86/ih264d_function_selector.c
+index 9fc5c39..43ba6e3 100644
+--- a/decoder/x86/ih264d_function_selector.c
++++ b/decoder/x86/ih264d_function_selector.c
+@@ -71,7 +71,9 @@ void ih264d_init_function_ptr(dec_struct_t *ps_codec)
+         case ARCH_X86_SSE42:
+         default:
+             ih264d_init_function_ptr_ssse3(ps_codec);
++#ifndef DISABLE_SSE42
+             ih264d_init_function_ptr_sse42(ps_codec);
++#endif
+         break;
+     }
+ }
+diff --git a/encoder/x86/ih264e_function_selector.c b/encoder/x86/ih264e_function_selector.c
+index b0acb19..f439d97 100644
+--- a/encoder/x86/ih264e_function_selector.c
++++ b/encoder/x86/ih264e_function_selector.c
+@@ -112,7 +112,9 @@ void ih264e_init_function_ptr(void *pv_codec)
+         case ARCH_X86_SSE42:
+         default:
+             ih264e_init_function_ptr_ssse3(ps_codec);
++#ifndef DISABLE_SSE42
+             ih264e_init_function_ptr_sse42(ps_codec);
++#endif
+             break;
+     }
+ }
+@@ -136,7 +138,11 @@ void ih264e_init_function_ptr(void *pv_codec)
+ */
+ IV_ARCH_T ih264e_default_arch(void)
+ {
++#ifdef DISABLE_SSE42
++    return ARCH_X86_SSSE3;
++#else
+     return ARCH_X86_SSE42;
++#endif
+ }
+ 
+ 

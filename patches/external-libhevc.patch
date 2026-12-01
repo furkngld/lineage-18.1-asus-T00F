@@ -1,0 +1,65 @@
+diff --git a/Android.bp b/Android.bp
+index 0e705cc..1596a21 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -349,9 +349,10 @@ cc_library_static {
+             cflags: [
+                 "-DX86",
+                 "-DDISABLE_AVX2",
+-                "-msse4.2",
++                "-DDISABLE_SSE42",
++                "-mssse3",
+                 "-mno-avx",
+-                "-DDEFAULT_ARCH=D_ARCH_X86_SSE42",
++                "-DDEFAULT_ARCH=D_ARCH_X86_SSSE3",
+             ],
+ 
+             local_include_dirs: [
+@@ -363,7 +364,6 @@ cc_library_static {
+                 "decoder/x86/ihevcd_function_selector.c",
+                 "decoder/x86/ihevcd_function_selector_generic.c",
+                 "decoder/x86/ihevcd_function_selector_ssse3.c",
+-                "decoder/x86/ihevcd_function_selector_sse42.c",
+                 "common/x86/ihevc_inter_pred_filters_ssse3_intr.c",
+                 "common/x86/ihevc_weighted_pred_ssse3_intr.c",
+                 "common/x86/ihevc_intra_pred_filters_ssse3_intr.c",
+@@ -377,14 +377,6 @@ cc_library_static {
+                 "common/x86/ihevc_mem_fns_ssse3_intr.c",
+                 "decoder/x86/ihevcd_fmt_conv_ssse3_intr.c",
+                 "decoder/x86/ihevcd_it_rec_dc_ssse3_intr.c",
+-                "common/x86/ihevc_inter_pred_filters_sse42_intr.c",
+-                "common/x86/ihevc_weighted_pred_sse42_intr.c",
+-                "common/x86/ihevc_intra_pred_filters_sse42_intr.c",
+-                "common/x86/ihevc_chroma_intra_pred_filters_sse42_intr.c",
+-                "common/x86/ihevc_itrans_recon_sse42_intr.c",
+-                "common/x86/ihevc_16x16_itrans_recon_sse42_intr.c",
+-                "common/x86/ihevc_32x32_itrans_recon_sse42_intr.c",
+-                "decoder/x86/ihevcd_it_rec_dc_sse42_intr.c",
+                 "common/x86/ihevc_tables_x86_intr.c",
+             ],
+         },
+diff --git a/decoder/x86/ihevcd_function_selector.c b/decoder/x86/ihevcd_function_selector.c
+index b058a62..4dc00a3 100644
+--- a/decoder/x86/ihevcd_function_selector.c
++++ b/decoder/x86/ihevcd_function_selector.c
+@@ -70,13 +70,19 @@ void ihevcd_init_function_ptr(void *pv_codec)
+             ihevcd_init_function_ptr_ssse3(pv_codec);
+             break;
+         case ARCH_X86_SSE42:
++#ifndef DISABLE_SSE42
+             ihevcd_init_function_ptr_sse42(pv_codec);
++#else
++            ihevcd_init_function_ptr_ssse3(pv_codec);
++#endif
+             break;
+         case ARCH_X86_AVX2:
+ #ifndef DISABLE_AVX2
+             ihevcd_init_function_ptr_avx2(pv_codec);
+-#else
++#elif !defined(DISABLE_SSE42)
+             ihevcd_init_function_ptr_sse42(pv_codec);
++#else
++            ihevcd_init_function_ptr_ssse3(pv_codec);
+ #endif
+             break;
+         default:

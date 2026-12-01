@@ -1,0 +1,39 @@
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index 62d06f2ea..298227640 100755
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -198,22 +198,6 @@
+             </intent-filter>
+         </activity-alias>
+ 
+-        <!-- This activity acts as a trampoline to the new Camera activity
+-             in com.android.camera2 package, so that existing shortcuts
+-             are preserved. -->
+-        <activity android:name="com.android.camera.CameraActivity"
+-            android:icon="@mipmap/ic_launcher_camera"
+-            android:label="@string/camera_label"
+-            android:taskAffinity="com.android.camera.CameraActivity"
+-            android:theme="@style/android:Theme.NoDisplay" />
+-        <activity-alias android:name="com.android.camera.CameraLauncher"
+-            android:label="@string/camera_label"
+-            android:targetActivity="com.android.camera.CameraActivity">
+-            <intent-filter>
+-                <action android:name="android.intent.action.MAIN" />
+-                <category android:name="android.intent.category.DEFAULT" />
+-            </intent-filter>
+-        </activity-alias>
+ 
+          <!-- This activity receives USB_DEVICE_ATTACHED intents and allows importing
+          media from attached MTP devices, like cameras and camera phones -->
+@@ -369,11 +353,6 @@
+         </activity>
+         <service android:name="com.android.gallery3d.app.BatchService" />
+ 
+-        <receiver android:name="com.android.camera.DisableCameraReceiver">
+-            <intent-filter>
+-                <action android:name="android.intent.action.BOOT_COMPLETED" />
+-            </intent-filter>
+-        </receiver>
+ 
+         <service android:name="com.android.camera.MediaSaveService" />
+ 

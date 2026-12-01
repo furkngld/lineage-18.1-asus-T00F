@@ -1,0 +1,12 @@
+type bluetooth_exec, exec_type, system_file_type, file_type;
+
+allow bluetooth config_file:dir search;
+allow bluetooth config_file:file r_file_perms;
+allow bluetooth asus_tee_device:chr_file rw_file_perms;
+allow bluetooth bluetooth_device:chr_file rw_file_perms;
+allow bluetooth sysfs_bluetooth_writable:file w_file_perms;
+
+allow hal_bluetooth_default audio_device:chr_file rw_file_perms;
+allow hal_bluetooth_default sysfs_bluetooth_writable:file rw_file_perms;
+allow hal_bluetooth_default self:capability { net_admin sys_nice };
+allow hal_bluetooth_default bluetooth_device:chr_file rw_file_perms;

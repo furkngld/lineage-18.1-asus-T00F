@@ -1,0 +1,17 @@
+// T00F vendor init library (soong port of the legacy init/Android.mk).
+// R's init links TARGET_INIT_VENDOR_LIB through vendor_init_defaults, which
+// requires the module to be a soong module — the old Android.mk definition
+// is invisible to soong.
+cc_library_static {
+    name: "libinit_ctp",
+    recovery_available: true,
+    srcs: ["init_ctp.cpp"],
+    cflags: [
+        "-Wall",
+        // ANDROID_TARGET was injected from TARGET_BOARD_PLATFORM by the
+        // legacy makefile; the platform is fixed for this device.
+        "-DANDROID_TARGET=\"clovertrail\"",
+    ],
+    include_dirs: ["system/core/init"],
+    static_libs: ["libbase"],
+}
