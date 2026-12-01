@@ -251,6 +251,13 @@ static void pulse_touchboost(bool rate_limit)
     }
 }
 
+static void pulse_launchboost(void)
+{
+    static int boostpulse_fd = -1;
+    write_pulse_fd(BOOSTPULSE_PATH, &boostpulse_fd);
+    pulse_touchboost(false);
+}
+
 static void power_set_interactive(struct power_module *, int on)
 {
     pthread_mutex_lock(&profile_lock);
@@ -319,12 +326,17 @@ static void power_hint( __attribute__((unused)) struct power_module *module,
     }
 
     case POWER_HINT_LAUNCH: {
-        int profile = (data && *(int32_t *)data) ? PROFILE_HIGH_PERFORMANCE
-                                                : PROFILE_BALANCED;
+        bool launch_on = (data && *(int32_t *)data);
+        int profile = launch_on ? PROFILE_HIGH_PERFORMANCE
+                                : PROFILE_BALANCED;
         pthread_mutex_lock(&profile_lock);
         set_power_profile(profile);
-        if (interactive)
-            pulse_touchboost(false);
+        if (interactive) {
+            if (launch_on)
+                pulse_launchboost();
+            else
+                pulse_touchboost(false);
+        }
         pthread_mutex_unlock(&profile_lock);
         break;
     }

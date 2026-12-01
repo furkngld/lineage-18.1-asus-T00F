@@ -9,14 +9,12 @@ LOCAL_OVERRIDES_MODULES := \
     Backgrounds \
     BasicDreams \
     EasterEgg \
-    LiveWallpapersPicker \
     ManagedProvisioning \
     NotoSansCuneiform-Regular.ttf \
     NotoSansEgyptianHieroglyphs-Regular.ttf \
     NotoSerifCJK-Regular.ttc \
     PhotoTable \
     Seedvault \
-    ThemePicker \
     Traceur \
     Updater
 include $(BUILD_PREBUILT)

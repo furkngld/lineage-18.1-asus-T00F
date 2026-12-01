@@ -210,9 +210,11 @@ on property:service.adb.root=1
     write /sys/class/android_usb/android0/enable 1
 
 on shutdown
+    write /sys/class/backlight/psb-bl/brightness 0
     write /sys/devices/virtual/misc/watchdog/shutdown_ongoing 1
 
 on property:sys.powerctl=shutdown*
+    write /sys/class/backlight/psb-bl/brightness 0
     write /sys/devices/virtual/misc/watchdog/shutdown_ongoing 1
 
 on property:sys.powerctl=reboot*

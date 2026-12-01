@@ -227,16 +227,10 @@ index e4600330f2e..1fbb8915b53 100644
              updateBit(maskAndState, BIT_LINEOUT, status,"LINE-OUT") ;
              if (LOG) Slog.v(TAG, "mask " + maskAndState[0] + " state " + maskAndState[1]);
              return Pair.create(maskAndState[0],maskAndState[1]);
-diff --git a/services/core/java/com/android/server/policy/PhoneWindowManager.java b/services/core/java/com/android/server/policy/PhoneWindowManager.java
-index 28724e2ebe9..00c36ded1b5 100644
---- a/services/core/java/com/android/server/policy/PhoneWindowManager.java
-+++ b/services/core/java/com/android/server/policy/PhoneWindowManager.java
-@@ -360,7 +360,7 @@ public class PhoneWindowManager implements WindowManagerPolicy {
-     }
- 
-     /** Amount of time (in milliseconds) to wait for windows drawn before powering on. */
--    static final int WAITING_FOR_DRAWN_TIMEOUT = 1000;
-+    static final int WAITING_FOR_DRAWN_TIMEOUT = 150;
- 
-     /** Amount of time (in milliseconds) a toast window can be shown. */
-     public static final int TOAST_WINDOW_TIMEOUT = 3500; // 3.5 seconds
+diff --git a/services/core/java/com/android/server/display/DisplayPowerController.java b/services/core/java/com/android/server/display/DisplayPowerController.java
+index f77f0e302aa..4fc5a998954 100644
+--- a/services/core/java/com/android/server/display/DisplayPowerController.java
++++ b/services/core/java/com/android/server/display/DisplayPowerController.java
+@@ -533,7 +533,8 @@ final class DisplayPowerController implements AutomaticBrightnessController.Call
+             }
+   
