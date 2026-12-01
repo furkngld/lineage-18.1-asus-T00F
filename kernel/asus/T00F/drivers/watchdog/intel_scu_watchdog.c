@@ -674,6 +674,7 @@ static int reboot_notifier(struct notifier_block *this,
 
 		case SYS_HALT:
 		case SYS_POWER_OFF:
+			watchdog_device.shutdown_flag = true;
 			ret = watchdog_set_reset_type(
 				watchdog_device.shutdown_wd_action);
 			intel_scu_stop();

@@ -25,8 +25,9 @@ Unified device tree, Linux 3.10 Clovertrail kernel, proprietary vendor blobs, an
 - **Touchscreen & DT2W:** Synaptics DSX touch + Double-Tap-to-Wake (`screen_interactive` sysfs integration via PowerHAL)
 - **Audio & Wired Headset:** Speaker, earpiece, mic, Bluetooth audio, and RT5647 codec jack detection (`CTP_BTN_GPIO` / `CODEC_INT_N`)
 - **FM Radio (No Bluetooth Toggle Required):** Broadcom BCM2076B1 on-demand FM HCI multiplexer (`fm_hci_server`) in Bluetooth HAL, working independently without turning on Bluetooth, with live notification frequency updates
-- **Wi-Fi, RIL, GPS, Sensors, Camera & Hardware Video Decode/Encode:** Intel VA-API / OMX IL (`msvdx` / `topaz`) with `libshim_wrs`
-- **Power Management & Standby (`S0i3` / `D0i3`):** Proper `early_suspend` OSPM island gating for SGX/Display/Video islands and Android 11 `bcmdhd` `SETSUSPENDMODE` packet filtering + `bcn_li_dtim=3`
+- **Wi-Fi, RIL, GPS, Sensors, Camera & Video Decode/Encode:** Intel VA-API / OMX IL (`H.264/AVC`, `MPEG-4`, `H.263`, `VC-1`) via `msvdx` / `topaz` with `libshim_wrs` (`0x100` hardware rank), plus Codec2 (`debug.stagefright.ccodec=4`, `0x200` software rank) SSSE3 multi-threaded `libaom` AV1 (`AV1D_SET_ROW_MT`) and `libvpx` VP9 (`VP9D_SET_ROW_MT`, `VP9D_SET_LOOP_FILTER_OPT`) with GPU/HWC YUV composition
+- **ARMv7 App Translation (Intel Houdini):** ART `libnativebridge` v2->v6 adapter supporting Houdini `6.1.2d_x.48748` (`binfmt_misc`, uncompressed `STORED` APK `.so` extraction, `EM_ARM` `DT_NEEDED` preloading, and namespace path isolation; requires `vendor/intel/houdini`)
+- **Power Management, Clean Power-Off & Standby (`S0i3` / `D0i3`):** Proper `early_suspend` OSPM island gating for SGX/Display/Video islands, Android 11 `bcmdhd` `SETSUSPENDMODE` packet filtering + `bcn_li_dtim=3`, and clean `S5` shutdown (secondary CPU offline, Clovertrail+ PMU `S5` entry, OSIP/SCU watchdog shutdown guards)
 
 ---
 
@@ -36,6 +37,8 @@ Unified device tree, Linux 3.10 Clovertrail kernel, proprietary vendor blobs, an
 - **VoLTE / IMS:** Not supported on this platform/modem.
 - **5 GHz Wi-Fi:** Hardware (`BCM43362`) is 2.4 GHz only (`config_wifi_dual_band_support=false`).
 - **GPU `gburst` 533 MHz Boost:** Not fused on Atom Z2560 silicon (`PWRGT_STS_BURST_SUPPORT_PRESENT_BIT` absent; GPU runs at 400 MHz).
+- **No Fixed-Function VP9/AV1 Decode Silicon:** Atom Z2560 `VXD392` hardware decode covers `H.264/AVC`, `MPEG-4`, `H.263`, and `VC-1` only, and SGX544MP2 is OpenGL ES 2.0 only (no compute shaders); VP9 and AV1 therefore run via tuned SSSE3 CPU decoding + GPU YUV->RGB composition.
+- **Modern ARMv7-Only Apps on Houdini 6.1.2:** Houdini `6.1.2d_x.48748` guest libc lacks newer Android NDK symbols (e.g., `__sF`) required by some recent ARMv7-only APKs.
 
 ---
 
@@ -53,13 +56,19 @@ Unified device tree, Linux 3.10 Clovertrail kernel, proprietary vendor blobs, an
 - **SGX544MP2 & SurfaceFlinger Pipeline Tuning**
   - Custom `/system/etc/powervr.ini` (`ParamBufferSize=8MB`, `MaxParamBufferSize=32MB`, `PDSFragBufferSize=200KB`, enlarged vertex/index/ghosted BO limits) to eliminate mid-frame parameter buffer flushes
   - `SYS_SGX_ACTIVE_POWER_LATENCY_MS` raised from `2 ms` to `25 ms` in `sysconfig.c` so the GPU and GL3 cache stay warm across consecutive 60 Hz frames while still entering `D0i3` when idle
-  - SurfaceFlinger VSync phase offset (`5.0 ms` SF / `1.0 ms` app), `debug.sf.latch_unsignaled=1`, `max_frame_buffer_acquired_buffers=3`, and `use_context_priority=true`
+  - SurfaceFlinger VSync phase offsets (`10.0 ms` SF / `9.0 ms` early-GL / `1.0 ms` app), `debug.sf.disable_backpressure=1`, `debug.sf.latch_unsignaled=1`, `max_frame_buffer_acquired_buffers=3`, and `use_context_priority=true`
+  - `GraphicBufferMapper` `IMapper@2.x` fast-path (`ro.hardware.gralloc.mapper_version=2`) to skip cold-start `@4.0`/`@3.0` HAL probes, plus `GLESRenderEngine` `CLEAN_ALL` `glFlush()` and `HardwareBitmapUploader` CPU-lock stride-aligned uploads fixing post-reboot striped Recents thumbnails on PowerVR DDK 1.12
   - HWUI compatibility flags for DDK 1.12 (`disable_hardware_bitmaps=true`, `use_partial_updates=false`, `use_buffer_age=false`) and `0.5x` snappy transitions
 - **CPU, Scheduler & Memory**
   - `CONFIG_CPUSETS=y` + SMT-aware cpusets (`top-app`/`foreground`: `0-3`, `system-background`: `0-1`, `background`/`restricted`: `0`)
-  - 4-OPP `interactive` governor tuning (`800/933/1333/1600 MHz`) with instant `1600 MHz` `touchboostpulse` on touch/wake and `800 MHz` screen-off cap in PowerHAL
+  - 4-OPP `interactive` governor tuning (`800/933/1333/1600 MHz`, `go_hispeed_load=65`, `timer_rate=10000`, `touchboostpulse_duration=220000`) with instant `1600 MHz` `touchboostpulse` on touch/wake and `800 MHz` screen-off cap in PowerHAL
   - 4-stream parallel LZ4 ZRAM (`max_comp_streams=4`, `page-cluster=0`, `swappiness=100`)
-  - `deadline` I/O scheduler (`read_ahead_kb=512`), `westwood` TCP congestion control, `tcp_fastopen=3`, and unused `CONFIG_SCHEDSTATS` disabled
+  - `deadline` I/O scheduler (`read_ahead_kb=256`), `westwood` TCP congestion control, `tcp_fastopen=3`, and unused `CONFIG_SCHEDSTATS` disabled
+- **VP9 / AV1 Media Pipeline & Houdini Native Bridge**
+  - Enabled Codec2 alongside Intel OMX (`debug.stagefright.ccodec=4`, `build/soong/apex/apex.go` including `libaom` + `libcodec2_soft_av1dec_aom`) with `AV1D_SET_ROW_MT`, `VP9D_SET_ROW_MT`, and `VP9D_SET_LOOP_FILTER_OPT` compiled cleanly for x86 `SSSE3`-only Atom Z2560
+  - Fixed ART `libnativebridge` `NativeBridgeV2Callbacks` struct truncation, namespace path lookup, uncompressed APK `.so` extraction, and ARM `DT_NEEDED` preloading for Houdini v2
+- **Clean `S5` Power-Off**
+  - `kernel_power_off()` non-boot CPU offlining, Clovertrail+ `pmu_power_off()` PMU `S5` entry + `mwait(C6_HINT)`, `intel_mid_osip` MSIC `0x19` guard, `intel_scu_watchdog` shutdown flag, and `init.common.rc` `on shutdown` handling so power-off halts cleanly instead of rebooting
 - **Battery Optimization Without Performance Loss**
   - `bcmdhd` `-DDHD_USE_EARLYSUSPEND` removed so Android 11 `wpa_supplicant` `SETSUSPENDMODE 1/0` activates BCM43362 RX packet filtering and DTIM skip on screen-off
   - `S0i3` / `D0i3` display & GFX island gating via PowerHAL -> `/sys/devices/pci0000:00/0000:00:02.0/early_suspend`

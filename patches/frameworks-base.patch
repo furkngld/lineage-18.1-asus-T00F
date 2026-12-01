@@ -39,6 +39,83 @@ index f7877590869..f75e4e33ae5 100644
              final RenderNode node = RenderNode.create("BitmapTemporary", null);
              node.setLeftTopRightBottom(0, 0, width, height);
              node.setClipToBounds(false);
+diff --git a/libs/hwui/HardwareBitmapUploader.cpp b/libs/hwui/HardwareBitmapUploader.cpp
+index a3d552faeb0..0975c821de9 100644
+--- a/libs/hwui/HardwareBitmapUploader.cpp
++++ b/libs/hwui/HardwareBitmapUploader.cpp
+@@ -29,6 +29,8 @@
+ #include <GrContext.h>
+ #include <SkCanvas.h>
+ #include <SkImage.h>
++#include <cutils/properties.h>
++#include <cstring>
+ #include <utils/GLUtils.h>
+ #include <utils/Trace.h>
+ #include <utils/TraceUtils.h>
+@@ -307,6 +309,8 @@ bool HardwareBitmapUploader::hasFP16Support() {
+ }
+ 
+ static FormatInfo determineFormat(const SkBitmap& skBitmap, bool usingGL) {
++    static const bool sDisableHwBitmaps =
++            property_get_bool("ro.hwui.disable_hardware_bitmaps", false);
+     FormatInfo formatInfo;
+     switch (skBitmap.info().colorType()) {
+         case kRGBA_8888_SkColorType:
+@@ -340,7 +344,7 @@ static FormatInfo determineFormat(const SkBitmap& skBitmap, bool usingGL) {
+             formatInfo.vkFormat = VK_FORMAT_R5G6B5_UNORM_PACK16;
+             break;
+         case kGray_8_SkColorType:
+-            formatInfo.isSupported = usingGL;
++            formatInfo.isSupported = usingGL && !sDisableHwBitmaps;
+             formatInfo.pixelFormat = PIXEL_FORMAT_RGBA_8888;
+             formatInfo.format = GL_LUMINANCE;
+             formatInfo.type = GL_UNSIGNED_BYTE;
+@@ -394,6 +398,45 @@ sk_sp<Bitmap> HardwareBitmapUploader::allocateHardwareBitmap(const SkBitmap& sou
+     }
+ 
+     SkBitmap bitmap = makeHwCompatible(format, sourceBitmap);
++    static const bool sUseSwUpload =
++            property_get_bool("ro.hwui.disable_hardware_bitmaps", false);
++
++    if (sUseSwUpload &&
++        (format.pixelFormat == PIXEL_FORMAT_RGBA_8888 ||
++         format.pixelFormat == PIXEL_FORMAT_RGB_565)) {
++        sp<GraphicBuffer> swBuffer = new GraphicBuffer(
++                static_cast<uint32_t>(bitmap.width()), static_cast<uint32_t>(bitmap.height()),
++                format.pixelFormat,
++                GraphicBuffer::USAGE_HW_TEXTURE | GraphicBuffer::USAGE_SW_WRITE_OFTEN |
++                        GraphicBuffer::USAGE_SW_READ_OFTEN,
++                std::string("Bitmap::allocateHardwareBitmap pid [") + std::to_string(getpid()) +
++                        "]");
++
++        if (swBuffer->initCheck() == OK) {
++            void* dst = nullptr;
++            if (swBuffer->lock(GraphicBuffer::USAGE_SW_WRITE_OFTEN, &dst) == OK && dst != nullptr) {
++                const size_t bpp = static_cast<size_t>(bitmap.info().bytesPerPixel());
++                const size_t copyBytes = static_cast<size_t>(bitmap.width()) * bpp;
++                const size_t srcRowBytes = bitmap.rowBytes();
++                const size_t dstRowBytes = static_cast<size_t>(swBuffer->getStride()) * bpp;
++                const uint8_t* srcPtr = static_cast<const uint8_t*>(bitmap.getPixels());
++                uint8_t* dstPtr = static_cast<uint8_t*>(dst);
++
++                if (srcPtr != nullptr && dstRowBytes >= copyBytes && srcRowBytes >= copyBytes) {
++                    for (int y = 0; y < bitmap.height(); ++y) {
++                        memcpy(dstPtr + static_cast<size_t>(y) * dstRowBytes,
++                               srcPtr + static_cast<size_t>(y) * srcRowBytes, copyBytes);
++                    }
++                    swBuffer->unlock();
++                    return Bitmap::createFrom(swBuffer->toAHardwareBuffer(), bitmap.colorType(),
++                                              bitmap.refColorSpace(), bitmap.alphaType(),
++                                              Bitmap::computePalette(bitmap));
++                }
++                swBuffer->unlock();
++            }
++        }
++    }
++
+     sp<GraphicBuffer> buffer = new GraphicBuffer(
+             static_cast<uint32_t>(bitmap.width()), static_cast<uint32_t>(bitmap.height()),
+             format.pixelFormat,
 diff --git a/libs/hwui/jni/BitmapFactory.cpp b/libs/hwui/jni/BitmapFactory.cpp
 index d4e27d81250..178bd80a8b2 100644
 --- a/libs/hwui/jni/BitmapFactory.cpp

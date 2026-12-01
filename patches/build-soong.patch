@@ -1,0 +1,20 @@
+diff --git a/apex/apex.go b/apex/apex.go
+index f86a0866..bb03d8a3 100644
+--- a/apex/apex.go
++++ b/apex/apex.go
+@@ -382,6 +382,7 @@ func makeApexAvailableBaseline() map[string][]string {
+ 		"libFLAC-headers",
+ 		"libFraunhoferAAC",
+ 		"libLibGuiProperties",
++		"libaom",
+ 		"libarect",
+ 		"libaudio_system_headers",
+ 		"libaudioutils",
+@@ -407,6 +408,7 @@ func makeApexAvailableBaseline() map[string][]string {
+ 		"libcodec2_soft_amrnbenc",
+ 		"libcodec2_soft_amrwbdec",
+ 		"libcodec2_soft_amrwbenc",
++		"libcodec2_soft_av1dec_aom",
+ 		"libcodec2_soft_av1dec_gav1",
+ 		"libcodec2_soft_avcdec",
+ 		"libcodec2_soft_avcenc",

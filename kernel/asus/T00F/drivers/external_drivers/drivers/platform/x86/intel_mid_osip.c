@@ -302,15 +302,14 @@ static int osip_shutdown_notifier_call(struct notifier_block *notifier,
 		pr_info("%s: notified [%s] command\n", __func__, cmd);
 		pr_info("%s(): sys power off ...\n", __func__);
 
-		ret = intel_scu_ipc_iowrite8(PMIC_USBIDCTRL_ADDR, 0x00);
-		if (ret)
-			pr_err("%s(): PMIC USBIDCTRL clear failed\n", __func__);
-
 		if (get_force_shutdown_occured()) {
-			/* BZ 174011 software workaround: clear USBIDCTRL to avoid reboot */
-			ret = intel_scu_ipc_iowrite8(PMIC_USBIDCTRL_ADDR, 0x00);
-			if (ret)
-				pr_err("%s(): PMIC USBIDCTRL clear failed\n", __func__);
+			/* BZ 174011 software workaround (TNG/ANN Basin Cove PMIC only) */
+			if ((intel_mid_identify_cpu() == INTEL_MID_CPU_CHIP_TANGIER) ||
+					(intel_mid_identify_cpu() == INTEL_MID_CPU_CHIP_ANNIEDALE)) {
+				ret = intel_scu_ipc_iowrite8(PMIC_USBIDCTRL_ADDR, 0x00);
+				if (ret)
+					pr_err("%s(): PMIC USBIDCTRL clear failed\n", __func__);
+			}
 			pr_warn("[SHTDWN] %s: Force shutdown occured, delaying ...\n",
 				__func__);
 			mdelay(FORCE_SHUTDOWN_DELAY_IN_MSEC);

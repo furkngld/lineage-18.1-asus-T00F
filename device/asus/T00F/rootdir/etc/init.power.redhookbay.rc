@@ -1,7 +1,7 @@
 on property:sys.boot_completed=1
     setprop sys.io.scheduler deadline
     write /sys/block/mmcblk0/queue/scheduler deadline
-    write /sys/block/mmcblk0/queue/read_ahead_kb 512
+    write /sys/block/mmcblk0/queue/read_ahead_kb 256
     write /sys/block/mmcblk0/queue/rotational 0
     write /sys/block/mmcblk0/queue/iostats 0
     write /sys/block/mmcblk0/queue/add_random 0
@@ -46,15 +46,15 @@ on property:sys.boot_completed=1
     # Balanced performance + battery interactive tuning for Atom Z2560 (800/933/1333/1600 MHz):
     # Background ripples scale smoothly through 933/1333 MHz, while touch/interaction hits 1600 MHz instantly.
     write /sys/devices/system/cpu/cpufreq/interactive/hispeed_freq 1333000
-    write /sys/devices/system/cpu/cpufreq/interactive/go_hispeed_load 70
+    write /sys/devices/system/cpu/cpufreq/interactive/go_hispeed_load 65
     write /sys/devices/system/cpu/cpufreq/interactive/target_loads "65 933000:75 1333000:82 1600000:90"
-    write /sys/devices/system/cpu/cpufreq/interactive/above_hispeed_delay "15000 1333000:20000"
-    write /sys/devices/system/cpu/cpufreq/interactive/timer_rate 20000
+    write /sys/devices/system/cpu/cpufreq/interactive/above_hispeed_delay "10000 1333000:15000"
+    write /sys/devices/system/cpu/cpufreq/interactive/timer_rate 10000
     write /sys/devices/system/cpu/cpufreq/interactive/min_sample_time 30000
     write /sys/devices/system/cpu/cpufreq/interactive/timer_slack 80000
     write /sys/devices/system/cpu/cpufreq/interactive/boostpulse_duration 200000
     write /sys/devices/system/cpu/cpufreq/interactive/touchboost_freq 1600000
-    write /sys/devices/system/cpu/cpufreq/interactive/touchboostpulse_duration 180000
+    write /sys/devices/system/cpu/cpufreq/interactive/touchboostpulse_duration 220000
     write /sys/devices/system/cpu/cpufreq/interactive/io_is_busy 1
 
     # Post-boot SMT-aware cpuset isolation (Atom Z2560: Core 0 = 0-1, Core 1 = 2-3)

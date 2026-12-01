@@ -14,7 +14,7 @@ index dc3994a20..6eb5eec61 100644
  
          // Let this thread exit the thread pool if it is no longer
 diff --git a/libs/renderengine/gl/GLESRenderEngine.cpp b/libs/renderengine/gl/GLESRenderEngine.cpp
-index 0285c2f6f..1a19350d3 100644
+index 0285c2f6f..52b19af71 100644
 --- a/libs/renderengine/gl/GLESRenderEngine.cpp
 +++ b/libs/renderengine/gl/GLESRenderEngine.cpp
 @@ -119,6 +119,28 @@ namespace gl {
@@ -115,13 +115,14 @@ index 0285c2f6f..1a19350d3 100644
      uint32_t textureName = glFramebuffer->getTextureName();
      uint32_t framebufferName = glFramebuffer->getFramebufferName();
  
-@@ -940,11 +1017,11 @@ bool GLESRenderEngine::cleanupPostRender(CleanupMode mode) {
+@@ -940,11 +1017,12 @@ bool GLESRenderEngine::cleanupPostRender(CleanupMode mode) {
              std::lock_guard<std::mutex> lock(mRenderingMutex);
              mImageCache.clear();
          }
 +        // Bind the texture to dummy data so that backing image data can be freed.
 +        GLFramebuffer* glFramebuffer = static_cast<GLFramebuffer*>(getFramebufferForDrawing());
 +        glFramebuffer->allocateBuffers(1, 1, mPlaceholderDrawBuffer);
++        glFlush();
      }
  
 -    // Bind the texture to dummy data so that backing image data can be freed.
@@ -130,7 +131,7 @@ index 0285c2f6f..1a19350d3 100644
      // Release the cached fence here, so that we don't churn reallocations when
      // we could no-op repeated calls of this method instead.
      mLastDrawFence = nullptr;
-@@ -1009,14 +1086,21 @@ EGLImageKHR GLESRenderEngine::createFramebufferImageIfNeeded(ANativeWindowBuffer
+@@ -1009,14 +1087,21 @@ EGLImageKHR GLESRenderEngine::createFramebufferImageIfNeeded(ANativeWindowBuffer
                                            nativeBuffer, attributes);
      if (useFramebufferCache) {
          if (image != EGL_NO_IMAGE_KHR) {
@@ -170,3 +171,43 @@ index 383486b6b..14423cd62 100644
      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_MIRRORED_REPEAT);
+diff --git a/libs/ui/GraphicBufferMapper.cpp b/libs/ui/GraphicBufferMapper.cpp
+index d20bd7a89..b09563b64 100644
+--- a/libs/ui/GraphicBufferMapper.cpp
++++ b/libs/ui/GraphicBufferMapper.cpp
+@@ -29,6 +29,7 @@
+ #include <sync/sync.h>
+ #pragma clang diagnostic pop
+ 
++#include <cutils/properties.h>
+ #include <utils/Log.h>
+ #include <utils/Trace.h>
+ 
+@@ -46,12 +47,27 @@ namespace android {
+ ANDROID_SINGLETON_STATIC_INSTANCE( GraphicBufferMapper )
+ 
+ void GraphicBufferMapper::preloadHal() {
++    static const int sForceMapperVersion =
++            property_get_int32("ro.hardware.gralloc.mapper_version", 0);
++    if (sForceMapperVersion == 2) {
++        Gralloc2Mapper::preload();
++        return;
++    }
+     Gralloc2Mapper::preload();
+     Gralloc3Mapper::preload();
+     Gralloc4Mapper::preload();
+ }
+ 
+ GraphicBufferMapper::GraphicBufferMapper() {
++    static const int sForceMapperVersion =
++            property_get_int32("ro.hardware.gralloc.mapper_version", 0);
++    if (sForceMapperVersion == 2) {
++        mMapper = std::make_unique<const Gralloc2Mapper>();
++        if (mMapper->isLoaded()) {
++            mMapperVersion = Version::GRALLOC_2;
++            return;
++        }
++    }
+     mMapper = std::make_unique<const Gralloc4Mapper>();
+     if (mMapper->isLoaded()) {
+         mMapperVersion = Version::GRALLOC_4;

@@ -447,7 +447,7 @@ $(call inherit-product-if-exists, hardware/broadcom/wlan/bcmdhd/firmware/bcm4339
 
 # Media & Power fixes
 PRODUCT_PROPERTY_OVERRIDES += \
-    debug.stagefright.ccodec=0 \
+    debug.stagefright.ccodec=4 \
     ro.rebootchargermode=false
 
 PRODUCT_PACKAGES += \

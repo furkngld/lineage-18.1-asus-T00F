@@ -209,9 +209,11 @@ on property:service.adb.root=1
     restart adbd
     write /sys/class/android_usb/android0/enable 1
 
+on shutdown
+    write /sys/devices/virtual/misc/watchdog/shutdown_ongoing 1
+
 on property:sys.powerctl=shutdown*
     write /sys/devices/virtual/misc/watchdog/shutdown_ongoing 1
-    write /sys/module/intel_mid_osip/parameters/force_shutdown_occured 1
 
 on property:sys.powerctl=reboot*
     write /sys/devices/virtual/misc/watchdog/reboot_ongoing 1

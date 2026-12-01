@@ -1,61 +1,676 @@
 diff --git a/libnativebridge/native_bridge.cc b/libnativebridge/native_bridge.cc
-index b24d14ade2..04f85d7c1e 100644
+index b24d14ade2..33a6a924ea 100644
 --- a/libnativebridge/native_bridge.cc
 +++ b/libnativebridge/native_bridge.cc
-@@ -200,6 +200,83 @@ static void CloseNativeBridge(bool with_error) {
+@@ -19,6 +19,7 @@
+ #include "nativebridge/native_bridge.h"
+ 
+ #include <dlfcn.h>
++#include <elf.h>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <stdio.h>
+@@ -26,7 +27,13 @@
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
++#include <cstdint>
+ #include <cstring>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <unordered_set>
++#include <vector>
+ 
+ #include <android-base/macros.h>
+ #include <log/log.h>
+@@ -120,6 +127,7 @@ static const NativeBridgeRuntimeCallbacks* runtime_callbacks = nullptr;
+ 
+ // The app's code cache directory.
+ static char* app_code_cache_dir = nullptr;
++static std::string g_v2_code_cache_dir;
+ 
+ // Code cache directory (relative to the application private directory)
+ // Ideally we'd like to call into framework to retrieve this name. However that's considered an
+@@ -200,6 +208,694 @@ static void CloseNativeBridge(bool with_error) {
    ReleaseAppCodeCacheDir();
  }
  
-+// ----------------------------------------------------------------------------
-+// Houdini Native Bridge v2 -> v6 Compatibility Adapter
-+// Intel Atom Cloverview (Saltwell) only supports Houdini v2 (6.1.2d_x / 5.0.4_x).
-+// Android 11 ART and libnativeloader require namespace and pre-zygote callbacks (v3-v6).
-+// This adapter provides transparent flat-namespace translation so Houdini v2 operates
-+// flawlessly inside Android 11.
-+// ----------------------------------------------------------------------------
-+static NativeBridgeCallbacks g_v2_adapted_callbacks;
-+static const NativeBridgeCallbacks* g_real_v2_callbacks = nullptr;
++}  // extern "C"
 +
-+static bool v2_shim_isCompatibleWith(uint32_t bridge_version) {
-+  return bridge_version <= PRE_ZYGOTE_FORK_VERSION;
++namespace {
++
++// Holds ONLY the v1/v2 fields of NativeBridgeCallbacks so we never read past
++// the 32-byte NativeBridgeItf exported by Houdini v2 (6.1.2d_x).
++struct NativeBridgeV2Callbacks {
++  uint32_t version;
++  bool (*initialize)(const struct NativeBridgeRuntimeCallbacks* runtime_cbs,
++                     const char* private_dir, const char* instruction_set);
++  void* (*loadLibrary)(const char* libpath, int flag);
++  void* (*getTrampoline)(void* handle, const char* name, const char* shorty, uint32_t len);
++  bool (*isSupported)(const char* libpath);
++  const struct NativeBridgeRuntimeValues* (*getAppEnv)(const char* instruction_set);
++  bool (*isCompatibleWith)(uint32_t bridge_version);
++  NativeBridgeSignalHandlerFn (*getSignalHandler)(int signal);
++};
++
++struct V2BridgeNamespace {
++  std::string name;
++  std::vector<std::string> search_paths;
++  V2BridgeNamespace* parent;
++};
++
++static NativeBridgeCallbacks g_v2_adapted_callbacks;
++static NativeBridgeV2Callbacks g_v2_real;
++static bool g_v2_real_valid = false;
++static std::mutex g_v2_ns_mutex;
++static std::vector<std::unique_ptr<V2BridgeNamespace>> g_v2_namespaces;
++static std::vector<std::string> g_v2_anon_paths;
++static V2BridgeNamespace g_v2_system_ns = {
++    "default",
++    {"/system/lib/arm", "/vendor/lib/arm"},
++    nullptr,
++};
++static thread_local std::string g_v2_last_error;
++
++static void SplitColonPaths(const char* raw_paths, std::vector<std::string>* out) {
++  if (raw_paths == nullptr || *raw_paths == '\0') {
++    return;
++  }
++  const char* cur = raw_paths;
++  while (*cur != '\0') {
++    const char* colon = strchr(cur, ':');
++    size_t len = (colon != nullptr) ? static_cast<size_t>(colon - cur) : strlen(cur);
++    if (len > 0) {
++      out->emplace_back(cur, len);
++    }
++    if (colon == nullptr) {
++      break;
++    }
++    cur = colon + 1;
++  }
 +}
 +
-+static int v2_shim_unloadLibrary(void* handle) {
-+  if (g_real_v2_callbacks && g_real_v2_callbacks->unloadLibrary) {
-+    return g_real_v2_callbacks->unloadLibrary(handle);
++static bool HasPathSegment(const std::string& entry, const char* seg) {
++  size_t seg_len = strlen(seg);
++  size_t pos = entry.find(seg);
++  while (pos != std::string::npos) {
++    bool left_ok = (pos == 0 || entry[pos - 1] == '/');
++    size_t after = pos + seg_len;
++    bool right_ok = (after == entry.size() || entry[after] == '/' || entry[after] == '!');
++    if (left_ok && right_ok) {
++      return true;
++    }
++    pos = entry.find(seg, pos + 1);
 +  }
++  return false;
++}
++
++static bool IsExplicitX86Path(const std::string& entry) {
++  return HasPathSegment(entry, "x86") || HasPathSegment(entry, "x86_64");
++}
++
++static bool IsArmAbiPath(const std::string& entry) {
++  return HasPathSegment(entry, "arm") ||
++         HasPathSegment(entry, "armeabi") ||
++         HasPathSegment(entry, "armeabi-v7a");
++}
++
++static uint16_t ReadLe16(const uint8_t* p) {
++  return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
++}
++
++static uint32_t ReadLe32(const uint8_t* p) {
++  return static_cast<uint32_t>(p[0]) |
++         (static_cast<uint32_t>(p[1]) << 8) |
++         (static_cast<uint32_t>(p[2]) << 16) |
++         (static_cast<uint32_t>(p[3]) << 24);
++}
++
++static std::string HexHash64(const std::string& s) {
++  uint64_t h = 14695981039346656037ULL;
++  for (unsigned char c : s) {
++    h ^= c;
++    h *= 1099511628211ULL;
++  }
++  char buf[17];
++  snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
++  return std::string(buf);
++}
++
++static std::string GetExtractBaseDir() {
++  if (!g_v2_code_cache_dir.empty()) {
++    return g_v2_code_cache_dir + "/nb_libs";
++  }
++  const char* tmpdir = getenv("TMPDIR");
++  if (tmpdir != nullptr && *tmpdir != '\0') {
++    return std::string(tmpdir) + "/nb_libs";
++  }
++  return "/data/local/tmp/nb_libs";
++}
++
++static bool EnsureDirExists(const std::string& dir_path) {
++  struct stat st;
++  if (stat(dir_path.c_str(), &st) == 0) {
++    return S_ISDIR(st.st_mode);
++  }
++  if (mkdir(dir_path.c_str(), 0700) == 0) {
++    return true;
++  }
++  return errno == EEXIST;
++}
++
++static std::string BasenameOf(const std::string& file_path) {
++  size_t slash = file_path.rfind('/');
++  return (slash == std::string::npos) ? file_path : file_path.substr(slash + 1);
++}
++
++static std::string DirnameOf(const std::string& file_path) {
++  size_t slash = file_path.rfind('/');
++  return (slash == std::string::npos) ? std::string() : file_path.substr(0, slash);
++}
++
++static bool PreadAll(int fd, void* dst, size_t count, off_t offset) {
++  uint8_t* out = static_cast<uint8_t*>(dst);
++  size_t done = 0;
++  while (done < count) {
++    ssize_t r = TEMP_FAILURE_RETRY(pread(fd, out + done, count - done,
++                                         offset + static_cast<off_t>(done)));
++    if (r <= 0) {
++      return false;
++    }
++    done += static_cast<size_t>(r);
++  }
++  return true;
++}
++
++// Extracts an uncompressed (STORED) native library referenced via "<apk>!/<inner>"
++// into <app_code_cache_dir>/nb_libs/<hash>/<soname> so Houdini v2 can open() it.
++static std::string ExtractFromApkIfNeeded(const std::string& zip_spec) {
++  size_t bang = zip_spec.find("!/");
++  if (bang == std::string::npos) {
++    return std::string();
++  }
++  std::string apk_path = zip_spec.substr(0, bang);
++  std::string inner_path = zip_spec.substr(bang + 2);
++  if (apk_path.empty() || inner_path.empty()) {
++    return std::string();
++  }
++
++  int apk_fd = TEMP_FAILURE_RETRY(open(apk_path.c_str(), O_RDONLY | O_CLOEXEC));
++  if (apk_fd < 0) {
++    return std::string();
++  }
++  struct ScopedFd {
++    int fd;
++    explicit ScopedFd(int f) : fd(f) {}
++    ~ScopedFd() {
++      if (fd >= 0) close(fd);
++    }
++  } fd_guard(apk_fd);
++
++  struct stat apk_st;
++  if (fstat(apk_fd, &apk_st) != 0 || apk_st.st_size < 22) {
++    return std::string();
++  }
++  off_t file_size = apk_st.st_size;
++  size_t tail_len = static_cast<size_t>(
++      file_size > 65557 ? 65557 : file_size);
++  off_t tail_off = file_size - static_cast<off_t>(tail_len);
++  std::vector<uint8_t> tail(tail_len);
++  if (!PreadAll(apk_fd, tail.data(), tail_len, tail_off)) {
++    return std::string();
++  }
++
++  // Locate ZIP End of Central Directory (0x06054b50).
++  size_t eocd_pos = std::string::npos;
++  for (size_t i = tail_len - 22 + 1; i > 0; --i) {
++    size_t idx = i - 1;
++    if (tail[idx] == 0x50 && tail[idx + 1] == 0x4b &&
++        tail[idx + 2] == 0x05 && tail[idx + 3] == 0x06) {
++      uint16_t comment_len = ReadLe16(&tail[idx + 20]);
++      if (idx + 22 + comment_len == tail_len) {
++        eocd_pos = idx;
++        break;
++      }
++    }
++  }
++  if (eocd_pos == std::string::npos) {
++    return std::string();
++  }
++
++  uint32_t cd_size = ReadLe32(&tail[eocd_pos + 12]);
++  uint32_t cd_offset = ReadLe32(&tail[eocd_pos + 16]);
++  if (cd_size == 0 || cd_size > 32u * 1024u * 1024u ||
++      static_cast<off_t>(cd_offset) + static_cast<off_t>(cd_size) > file_size) {
++    return std::string();
++  }
++
++  std::vector<uint8_t> cd(cd_size);
++  if (!PreadAll(apk_fd, cd.data(), cd_size, static_cast<off_t>(cd_offset))) {
++    return std::string();
++  }
++
++  uint16_t comp_method = 0xFFFFu;
++  uint32_t uncomp_size = 0;
++  uint32_t local_hdr_off = 0;
++  bool found = false;
++  size_t cur = 0;
++  while (cur + 46 <= cd_size) {
++    if (ReadLe32(&cd[cur]) != 0x02014b50u) {
++      break;
++    }
++    uint16_t fname_len = ReadLe16(&cd[cur + 28]);
++    uint16_t extra_len = ReadLe16(&cd[cur + 30]);
++    uint16_t comment_len = ReadLe16(&cd[cur + 32]);
++    if (cur + 46 + fname_len + extra_len + comment_len > cd_size) {
++      break;
++    }
++    if (fname_len == inner_path.size() &&
++        memcmp(&cd[cur + 46], inner_path.data(), fname_len) == 0) {
++      comp_method = ReadLe16(&cd[cur + 10]);
++      uncomp_size = ReadLe32(&cd[cur + 24]);
++      local_hdr_off = ReadLe32(&cd[cur + 42]);
++      found = true;
++      break;
++    }
++    cur += 46 + fname_len + extra_len + comment_len;
++  }
++  if (!found || comp_method != 0 || uncomp_size == 0) {
++    if (found && comp_method != 0) {
++      ALOGW("Compressed APK native library unsupported by Houdini v2: %s", zip_spec.c_str());
++    }
++    return std::string();
++  }
++
++  uint8_t lfh[30];
++  if (static_cast<off_t>(local_hdr_off) + 30 > file_size ||
++      !PreadAll(apk_fd, lfh, sizeof(lfh), static_cast<off_t>(local_hdr_off)) ||
++      ReadLe32(lfh) != 0x04034b50u) {
++    return std::string();
++  }
++  uint16_t lfh_fname_len = ReadLe16(&lfh[26]);
++  uint16_t lfh_extra_len = ReadLe16(&lfh[28]);
++  off_t data_off = static_cast<off_t>(local_hdr_off) + 30 + lfh_fname_len + lfh_extra_len;
++  if (data_off + static_cast<off_t>(uncomp_size) > file_size) {
++    return std::string();
++  }
++
++  std::string base_dir = GetExtractBaseDir();
++  if (!EnsureDirExists(base_dir)) {
++    return std::string();
++  }
++  std::string entry_dir = base_dir + "/" + HexHash64(zip_spec);
++  if (!EnsureDirExists(entry_dir)) {
++    return std::string();
++  }
++  std::string dst_path = entry_dir + "/" + BasenameOf(inner_path);
++
++  struct stat dst_st;
++  if (stat(dst_path.c_str(), &dst_st) == 0 &&
++      dst_st.st_size == static_cast<off_t>(uncomp_size) &&
++      dst_st.st_mtime >= apk_st.st_mtime) {
++    return dst_path;
++  }
++
++  std::string tmp_path = dst_path + ".tmp." + std::to_string(getpid());
++  int out_fd = TEMP_FAILURE_RETRY(
++      open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0700));
++  if (out_fd < 0) {
++    return std::string();
++  }
++
++  std::vector<uint8_t> buf(65536);
++  uint32_t remaining = uncomp_size;
++  off_t src_pos = data_off;
++  bool write_ok = true;
++  while (remaining > 0) {
++    size_t chunk = remaining > buf.size() ? buf.size() : remaining;
++    if (!PreadAll(apk_fd, buf.data(), chunk, src_pos)) {
++      write_ok = false;
++      break;
++    }
++    size_t written = 0;
++    while (written < chunk) {
++      ssize_t w = TEMP_FAILURE_RETRY(write(out_fd, buf.data() + written, chunk - written));
++      if (w <= 0) {
++        write_ok = false;
++        break;
++      }
++      written += static_cast<size_t>(w);
++    }
++    if (!write_ok) {
++      break;
++    }
++    src_pos += static_cast<off_t>(chunk);
++    remaining -= static_cast<uint32_t>(chunk);
++  }
++  close(out_fd);
++
++  if (!write_ok || chmod(tmp_path.c_str(), 0700) != 0 ||
++      rename(tmp_path.c_str(), dst_path.c_str()) != 0) {
++    unlink(tmp_path.c_str());
++    return std::string();
++  }
++  return dst_path;
++}
++
++static std::string TryCandidateInDir(const std::string& dir,
++                                     const std::string& soname,
++                                     std::string* out_source_spec) {
++  if (dir.empty()) {
++    return std::string();
++  }
++  std::string candidate = dir;
++  if (candidate.back() != '/') {
++    candidate.push_back('/');
++  }
++  candidate += soname;
++
++  if (candidate.find("!/") != std::string::npos) {
++    std::string extracted = ExtractFromApkIfNeeded(candidate);
++    if (!extracted.empty() && out_source_spec != nullptr) {
++      *out_source_spec = candidate;
++    }
++    return extracted;
++  }
++  if (access(candidate.c_str(), R_OK) == 0) {
++    if (out_source_spec != nullptr) {
++      *out_source_spec = candidate;
++    }
++    return candidate;
++  }
++  return std::string();
++}
++
++static std::string ResolveLibraryPath(const char* lib_path,
++                                      V2BridgeNamespace* bridge_ns,
++                                      std::string* out_source_spec) {
++  if (lib_path == nullptr || *lib_path == '\0') {
++    return std::string();
++  }
++  std::string req(lib_path);
++  if (req.find("!/") != std::string::npos) {
++    std::string extracted = ExtractFromApkIfNeeded(req);
++    if (!extracted.empty() && out_source_spec != nullptr) {
++      *out_source_spec = req;
++    }
++    return extracted;
++  }
++  if (req[0] == '/') {
++    if (access(req.c_str(), R_OK) == 0) {
++      if (out_source_spec != nullptr) {
++        *out_source_spec = req;
++      }
++      return req;
++    }
++    return std::string();
++  }
++
++  std::lock_guard<std::mutex> lock(g_v2_ns_mutex);
++  for (V2BridgeNamespace* cur = bridge_ns; cur != nullptr; cur = cur->parent) {
++    for (const std::string& dir : cur->search_paths) {
++      std::string found = TryCandidateInDir(dir, req, out_source_spec);
++      if (!found.empty()) {
++        return found;
++      }
++    }
++  }
++  for (const std::string& dir : g_v2_anon_paths) {
++    std::string found = TryCandidateInDir(dir, req, out_source_spec);
++    if (!found.empty()) {
++      return found;
++    }
++  }
++  if (bridge_ns == nullptr) {
++    for (const auto& ns_ptr : g_v2_namespaces) {
++      for (const std::string& dir : ns_ptr->search_paths) {
++        std::string found = TryCandidateInDir(dir, req, out_source_spec);
++        if (!found.empty()) {
++          return found;
++        }
++      }
++    }
++  }
++  for (const std::string& dir : g_v2_system_ns.search_paths) {
++    std::string found = TryCandidateInDir(dir, req, out_source_spec);
++    if (!found.empty()) {
++      return found;
++    }
++  }
++  return std::string();
++}
++
++static bool ReadArmElfNeededLibs(const std::string& elf_path,
++                                 std::vector<std::string>* out_needed) {
++  int fd = TEMP_FAILURE_RETRY(open(elf_path.c_str(), O_RDONLY | O_CLOEXEC));
++  if (fd < 0) {
++    return false;
++  }
++  struct ScopedFd {
++    int fd;
++    explicit ScopedFd(int f) : fd(f) {}
++    ~ScopedFd() {
++      if (fd >= 0) close(fd);
++    }
++  } fd_guard(fd);
++
++  struct stat st;
++  if (fstat(fd, &st) != 0) {
++    return false;
++  }
++  Elf32_Ehdr ehdr;
++  if (!PreadAll(fd, &ehdr, sizeof(ehdr), 0)) {
++    return false;
++  }
++  if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
++      ehdr.e_ident[EI_CLASS] != ELFCLASS32 ||
++      ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
++      ehdr.e_machine != EM_ARM ||
++      ehdr.e_phentsize != sizeof(Elf32_Phdr) ||
++      ehdr.e_phnum == 0 || ehdr.e_phnum > 128) {
++    return false;
++  }
++
++  std::vector<Elf32_Phdr> phdrs(ehdr.e_phnum);
++  if (!PreadAll(fd, phdrs.data(), phdrs.size() * sizeof(Elf32_Phdr),
++                static_cast<off_t>(ehdr.e_phoff))) {
++    return false;
++  }
++
++  const Elf32_Phdr* dyn_phdr = nullptr;
++  for (const Elf32_Phdr& ph : phdrs) {
++    if (ph.p_type == PT_DYNAMIC) {
++      dyn_phdr = &ph;
++      break;
++    }
++  }
++  if (dyn_phdr == nullptr || dyn_phdr->p_filesz < sizeof(Elf32_Dyn) ||
++      dyn_phdr->p_filesz > 1024u * 1024u) {
++    return false;
++  }
++
++  size_t dyn_count = dyn_phdr->p_filesz / sizeof(Elf32_Dyn);
++  std::vector<Elf32_Dyn> dyns(dyn_count);
++  if (!PreadAll(fd, dyns.data(), dyn_count * sizeof(Elf32_Dyn),
++                static_cast<off_t>(dyn_phdr->p_offset))) {
++    return false;
++  }
++
++  uint32_t strtab_vaddr = 0;
++  uint32_t strsz = 0;
++  bool has_strtab = false;
++  std::vector<uint32_t> needed_offsets;
++  for (const Elf32_Dyn& d : dyns) {
++    if (d.d_tag == DT_NULL) {
++      break;
++    } else if (d.d_tag == DT_STRTAB) {
++      strtab_vaddr = d.d_un.d_ptr;
++      has_strtab = true;
++    } else if (d.d_tag == DT_STRSZ) {
++      strsz = d.d_un.d_val;
++    } else if (d.d_tag == DT_NEEDED) {
++      needed_offsets.push_back(d.d_un.d_val);
++    }
++  }
++  if (!has_strtab || strsz == 0 || strsz > 4u * 1024u * 1024u || needed_offsets.empty()) {
++    return true;
++  }
++
++  off_t strtab_off = 0;
++  bool mapped = false;
++  for (const Elf32_Phdr& ph : phdrs) {
++    if (ph.p_type == PT_LOAD && strtab_vaddr >= ph.p_vaddr &&
++        strtab_vaddr < ph.p_vaddr + ph.p_filesz) {
++      strtab_off = static_cast<off_t>(ph.p_offset + (strtab_vaddr - ph.p_vaddr));
++      mapped = true;
++      break;
++    }
++  }
++  if (!mapped || strtab_off + static_cast<off_t>(strsz) > st.st_size) {
++    return false;
++  }
++
++  std::string strtab(strsz, '\0');
++  if (!PreadAll(fd, &strtab[0], strsz, strtab_off)) {
++    return false;
++  }
++  for (uint32_t off : needed_offsets) {
++    if (off < strsz) {
++      const char* s = strtab.c_str() + off;
++      if (*s != '\0') {
++        out_needed->emplace_back(s);
++      }
++    }
++  }
++  return true;
++}
++
++static bool SystemArmLibExists(const std::string& soname) {
++  std::string sys_path = "/system/lib/arm/" + soname;
++  if (access(sys_path.c_str(), R_OK) == 0) {
++    return true;
++  }
++  std::string vendor_path = "/vendor/lib/arm/" + soname;
++  return access(vendor_path.c_str(), R_OK) == 0;
++}
++
++static void PreloadLocalNeededLibs(const std::string& elf_path,
++                                   const std::string& source_spec,
++                                   V2BridgeNamespace* bridge_ns,
++                                   std::unordered_set<std::string>* visited) {
++  if (!g_v2_real_valid || g_v2_real.loadLibrary == nullptr) {
++    return;
++  }
++  std::vector<std::string> needed;
++  if (!ReadArmElfNeededLibs(elf_path, &needed) || needed.empty()) {
++    return;
++  }
++
++  std::string local_dir = DirnameOf(elf_path);
++  std::string source_dir =
++      (!source_spec.empty() && source_spec != elf_path) ? DirnameOf(source_spec) : std::string();
++
++  for (const std::string& dep : needed) {
++    if (!visited->insert(dep).second || SystemArmLibExists(dep)) {
++      continue;
++    }
++    std::string dep_source;
++    std::string dep_resolved;
++    if (!local_dir.empty()) {
++      dep_resolved = TryCandidateInDir(local_dir, dep, &dep_source);
++    }
++    if (dep_resolved.empty() && !source_dir.empty()) {
++      dep_resolved = TryCandidateInDir(source_dir, dep, &dep_source);
++    }
++    if (dep_resolved.empty()) {
++      dep_resolved = ResolveLibraryPath(dep.c_str(), bridge_ns, &dep_source);
++    }
++    if (!dep_resolved.empty()) {
++      PreloadLocalNeededLibs(dep_resolved, dep_source, bridge_ns, visited);
++      (void)g_v2_real.loadLibrary(dep_resolved.c_str(), RTLD_NOW | RTLD_GLOBAL);
++    }
++  }
++}
++
++}  // namespace
++
++extern "C" {
++
++static bool v2_shim_isCompatibleWith(uint32_t bridge_version) {
++  if (bridge_version == 0 || bridge_version > PRE_ZYGOTE_FORK_VERSION) {
++    return false;
++  }
++  if (bridge_version <= SIGNAL_VERSION && g_v2_real_valid &&
++      g_v2_real.isCompatibleWith != nullptr) {
++    return g_v2_real.isCompatibleWith(bridge_version);
++  }
++  return true;
++}
++
++static int v2_shim_unloadLibrary(void* /* handle */) {
++  // Houdini v2 does not support dlclose/unloadLibrary.
 +  return 0;
 +}
 +
 +static const char* v2_shim_getError() {
-+  if (g_real_v2_callbacks && g_real_v2_callbacks->getError) {
-+    return g_real_v2_callbacks->getError();
++  if (!g_v2_last_error.empty()) {
++    return g_v2_last_error.c_str();
 +  }
-+  return "NativeBridge v2 compat ok";
++  return "NativeBridge v2 no error";
 +}
 +
-+static bool v2_shim_isPathSupported(const char* path) {
-+  if (path == nullptr) return false;
-+  if (strstr(path, "arm") != nullptr || strstr(path, ".so") != nullptr) {
-+    return true;
++static bool v2_shim_isPathSupported(const char* library_path) {
++  if (library_path == nullptr || *library_path == '\0') {
++    return false;
 +  }
-+  if (g_real_v2_callbacks && g_real_v2_callbacks->isSupported) {
-+    return g_real_v2_callbacks->isSupported(path);
++  std::vector<std::string> entries;
++  SplitColonPaths(library_path, &entries);
++  for (const std::string& entry : entries) {
++    if (IsExplicitX86Path(entry)) {
++      continue;
++    }
++    if (IsArmAbiPath(entry)) {
++      return true;
++    }
++    if (entry.size() > 3 &&
++        entry.compare(entry.size() - 3, 3, ".so") == 0 &&
++        g_v2_real_valid && g_v2_real.isSupported != nullptr &&
++        g_v2_real.isSupported(entry.c_str())) {
++      return true;
++    }
 +  }
-+  return true;
++  return false;
 +}
 +
 +static bool v2_shim_initAnonymousNamespace(const char* /* public_ns_sonames */,
-+                                           const char* /* anon_ns_library_path */) {
++                                           const char* anon_ns_library_path) {
++  std::lock_guard<std::mutex> lock(g_v2_ns_mutex);
++  g_v2_anon_paths.clear();
++  SplitColonPaths(anon_ns_library_path, &g_v2_anon_paths);
 +  return true;
 +}
 +
 +static struct native_bridge_namespace_t* v2_shim_createNamespace(
-+    const char* /* name */, const char* /* ld_library_path */,
-+    const char* /* default_library_path */, uint64_t /* type */,
++    const char* name, const char* ld_library_path,
++    const char* default_library_path, uint64_t type,
 +    const char* /* permitted_when_isolated_path */,
-+    struct native_bridge_namespace_t* /* parent_ns */) {
-+  return reinterpret_cast<struct native_bridge_namespace_t*>(0x1);
++    struct native_bridge_namespace_t* parent_ns) {
++  auto ns_obj = std::make_unique<V2BridgeNamespace>();
++  ns_obj->name = (name != nullptr) ? name : "";
++  SplitColonPaths(ld_library_path, &ns_obj->search_paths);
++  SplitColonPaths(default_library_path, &ns_obj->search_paths);
++  ns_obj->parent = reinterpret_cast<V2BridgeNamespace*>(parent_ns);
++
++  std::lock_guard<std::mutex> lock(g_v2_ns_mutex);
++  if ((type & 0x2ULL) != 0) {  // ANDROID_NAMESPACE_TYPE_ALSO_USED_AS_ANONYMOUS
++    for (const std::string& p : ns_obj->search_paths) {
++      g_v2_anon_paths.push_back(p);
++    }
++  }
++  V2BridgeNamespace* raw_ptr = ns_obj.get();
++  g_v2_namespaces.push_back(std::move(ns_obj));
++  return reinterpret_cast<struct native_bridge_namespace_t*>(raw_ptr);
 +}
 +
 +static bool v2_shim_linkNamespaces(struct native_bridge_namespace_t* /* from */,
@@ -64,19 +679,45 @@ index b24d14ade2..04f85d7c1e 100644
 +  return true;
 +}
 +
-+static void* v2_shim_loadLibraryExt(const char* libpath, int flag,
-+                                   struct native_bridge_namespace_t* /* ns */) {
-+  if (g_real_v2_callbacks && g_real_v2_callbacks->loadLibrary) {
-+    return g_real_v2_callbacks->loadLibrary(libpath, flag);
++static void* v2_shim_loadLibraryExt(const char* lib_path, int flag,
++                                    struct native_bridge_namespace_t* ns) {
++  g_v2_last_error.clear();
++  if (!g_v2_real_valid || g_v2_real.loadLibrary == nullptr) {
++    g_v2_last_error = "Houdini v2 loadLibrary callback missing";
++    return nullptr;
 +  }
-+  return nullptr;
++  if (lib_path == nullptr || *lib_path == '\0') {
++    g_v2_last_error = "Empty native library path";
++    return nullptr;
++  }
++
++  V2BridgeNamespace* bridge_ns = reinterpret_cast<V2BridgeNamespace*>(ns);
++  std::string source_spec;
++  std::string resolved = ResolveLibraryPath(lib_path, bridge_ns, &source_spec);
++  const std::string& target_path = resolved.empty() ? std::string(lib_path) : resolved;
++
++  std::unordered_set<std::string> visited;
++  visited.insert(BasenameOf(target_path));
++  PreloadLocalNeededLibs(target_path, source_spec, bridge_ns, &visited);
++
++  void* loaded = g_v2_real.loadLibrary(target_path.c_str(), flag);
++  if (loaded == nullptr) {
++    g_v2_last_error = "Houdini v2 failed to load library: " + target_path;
++    ALOGW("%s", g_v2_last_error.c_str());
++  }
++  return loaded;
 +}
 +
 +static struct native_bridge_namespace_t* v2_shim_getVendorNamespace() {
-+  return nullptr;
++  return reinterpret_cast<struct native_bridge_namespace_t*>(&g_v2_system_ns);
 +}
 +
-+static struct native_bridge_namespace_t* v2_shim_getExportedNamespace(const char* /* name */) {
++static struct native_bridge_namespace_t* v2_shim_getExportedNamespace(const char* name) {
++  if (name != nullptr &&
++      (strcmp(name, "default") == 0 || strcmp(name, "system") == 0 ||
++       strcmp(name, "sphal") == 0)) {
++    return reinterpret_cast<struct native_bridge_namespace_t*>(&g_v2_system_ns);
++  }
 +  return nullptr;
 +}
 +
@@ -86,17 +727,35 @@ index b24d14ade2..04f85d7c1e 100644
  bool LoadNativeBridge(const char* nb_library_filename,
                        const NativeBridgeRuntimeCallbacks* runtime_cbs) {
    // We expect only one place that calls LoadNativeBridge: Runtime::Init. At that point we are not
-@@ -229,6 +306,25 @@ bool LoadNativeBridge(const char* nb_library_filename,
+@@ -229,6 +925,43 @@ bool LoadNativeBridge(const char* nb_library_filename,
          callbacks = reinterpret_cast<NativeBridgeCallbacks*>(dlsym(handle,
                                                                     kNativeBridgeInterfaceSymbol));
          if (callbacks != nullptr) {
 +          if (callbacks->version <= SIGNAL_VERSION) {
-+            ALOGI("Native bridge version %u detected (Houdini v2) - adapting to v6", callbacks->version);
-+            g_real_v2_callbacks = callbacks;
++            ALOGI("Native bridge version %u detected (Houdini v2) - adapting to v6",
++                  callbacks->version);
++            memset(&g_v2_real, 0, sizeof(g_v2_real));
++            g_v2_real.version = callbacks->version;
++            g_v2_real.initialize = callbacks->initialize;
++            g_v2_real.loadLibrary = callbacks->loadLibrary;
++            g_v2_real.getTrampoline = callbacks->getTrampoline;
++            g_v2_real.isSupported = callbacks->isSupported;
++            g_v2_real.getAppEnv = callbacks->getAppEnv;
++            if (callbacks->version >= SIGNAL_VERSION) {
++              g_v2_real.isCompatibleWith = callbacks->isCompatibleWith;
++              g_v2_real.getSignalHandler = callbacks->getSignalHandler;
++            }
++            g_v2_real_valid = true;
++
 +            memset(&g_v2_adapted_callbacks, 0, sizeof(g_v2_adapted_callbacks));
-+            g_v2_adapted_callbacks = *callbacks;
 +            g_v2_adapted_callbacks.version = PRE_ZYGOTE_FORK_VERSION;
++            g_v2_adapted_callbacks.initialize = g_v2_real.initialize;
++            g_v2_adapted_callbacks.loadLibrary = g_v2_real.loadLibrary;
++            g_v2_adapted_callbacks.getTrampoline = g_v2_real.getTrampoline;
++            g_v2_adapted_callbacks.isSupported = g_v2_real.isSupported;
++            g_v2_adapted_callbacks.getAppEnv = g_v2_real.getAppEnv;
 +            g_v2_adapted_callbacks.isCompatibleWith = v2_shim_isCompatibleWith;
++            g_v2_adapted_callbacks.getSignalHandler = g_v2_real.getSignalHandler;
 +            g_v2_adapted_callbacks.unloadLibrary = v2_shim_unloadLibrary;
 +            g_v2_adapted_callbacks.getError = v2_shim_getError;
 +            g_v2_adapted_callbacks.isPathSupported = v2_shim_isPathSupported;
@@ -112,6 +771,18 @@ index b24d14ade2..04f85d7c1e 100644
            if (isCompatibleWith(NAMESPACE_VERSION)) {
              // Store the handle for later.
              native_bridge_handle = handle;
+@@ -276,9 +1009,11 @@ bool PreInitializeNativeBridge(const char* app_data_dir_in, const char* instruct
+     const size_t len = strlen(app_data_dir_in) + strlen(kCodeCacheDir) + 2;  // '\0' + '/'
+     app_code_cache_dir = new char[len];
+     snprintf(app_code_cache_dir, len, "%s/%s", app_data_dir_in, kCodeCacheDir);
++    g_v2_code_cache_dir = app_code_cache_dir;
+   } else {
+     ALOGW("Application private directory isn't available.");
+     app_code_cache_dir = nullptr;
++    g_v2_code_cache_dir.clear();
+   }
+ 
+   // Bind-mount /system/lib{,64}/<isa>/cpuinfo to /proc/cpuinfo.
 diff --git a/runtime/jit/jit_code_cache.cc b/runtime/jit/jit_code_cache.cc
 index 83830024d6..6c300cb238 100644
 --- a/runtime/jit/jit_code_cache.cc

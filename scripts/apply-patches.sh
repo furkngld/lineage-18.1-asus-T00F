@@ -13,6 +13,7 @@ declare -A PATCH_MAP=(
     ["art"]="art.patch"
     ["bionic"]="bionic.patch"
     ["build/make"]="build-make.patch"
+    ["build/soong"]="build-soong.patch"
     ["external/conscrypt"]="external-conscrypt.patch"
     ["external/e2fsprogs"]="external-e2fsprogs.patch"
     ["external/libavc"]="external-libavc.patch"

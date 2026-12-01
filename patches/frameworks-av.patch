@@ -1,3 +1,57 @@
+diff --git a/media/codec2/components/aom/Android.bp b/media/codec2/components/aom/Android.bp
+index 61dbd4ccc2..69fa736016 100644
+--- a/media/codec2/components/aom/Android.bp
++++ b/media/codec2/components/aom/Android.bp
+@@ -8,7 +8,7 @@ cc_library_shared {
+     // coordinated with frameworks/av/media/codec2/components/gav1/Android.bp
+     // so only 1 of them has the official c2.android.av1.decoder name
+     cflags: [
+-        "-DCODECNAME=\"c2.android.av1-aom.decoder\"",
++        "-DCODECNAME=\"c2.android.av1.decoder\"",
+     ],
+ 
+     srcs: ["C2SoftAomDec.cpp"],
+diff --git a/media/codec2/components/aom/C2SoftAomDec.cpp b/media/codec2/components/aom/C2SoftAomDec.cpp
+index c7046cb0bc..5bb694e9d6 100644
+--- a/media/codec2/components/aom/C2SoftAomDec.cpp
++++ b/media/codec2/components/aom/C2SoftAomDec.cpp
+@@ -350,6 +350,10 @@ status_t C2SoftAomDec::initDecoder() {
+         return UNKNOWN_ERROR;
+     }
+ 
++    if (aom_codec_control(mCodecCtx, AV1D_SET_ROW_MT, 1u) != AOM_CODEC_OK) {
++        ALOGW("Failed to enable AV1 row-based multithreading");
++    }
++
+     return OK;
+ }
+ 
+diff --git a/media/codec2/components/gav1/Android.bp b/media/codec2/components/gav1/Android.bp
+index f37408935a..a08032c971 100644
+--- a/media/codec2/components/gav1/Android.bp
++++ b/media/codec2/components/gav1/Android.bp
+@@ -8,7 +8,7 @@ cc_library_shared {
+     // coordinated with frameworks/av/media/codec2/components/aom/Android.bp
+     // so only 1 of them has the official c2.android.av1.decoder name
+     cflags: [
+-        "-DCODECNAME=\"c2.android.av1.decoder\"",
++        "-DCODECNAME=\"c2.android.av1-gav1.decoder\"",
+     ],
+ 
+     srcs: ["C2SoftGav1Dec.cpp"],
+diff --git a/media/codec2/components/vpx/C2SoftVpxDec.cpp b/media/codec2/components/vpx/C2SoftVpxDec.cpp
+index 3eef1e3939..19d1a703d2 100644
+--- a/media/codec2/components/vpx/C2SoftVpxDec.cpp
++++ b/media/codec2/components/vpx/C2SoftVpxDec.cpp
+@@ -447,6 +447,8 @@ status_t C2SoftVpxDec::initDecoder() {
+     }
+ 
+     if (mMode == MODE_VP9) {
++        vpx_codec_control(mCodecCtx, VP9D_SET_ROW_MT, 1);
++        vpx_codec_control(mCodecCtx, VP9D_SET_LOOP_FILTER_OPT, 1);
+         using namespace std::string_literals;
+         for (int i = 0; i < mCoreCount; ++i) {
+             sp<ConverterThread> thread(new ConverterThread(mQueue));
 diff --git a/media/codec2/vndk/C2AllocatorIon.cpp b/media/codec2/vndk/C2AllocatorIon.cpp
 index 9410ce93fc..baac1d77cf 100644
 --- a/media/codec2/vndk/C2AllocatorIon.cpp
@@ -31,6 +85,21 @@ index 9410ce93fc..baac1d77cf 100644
          C2MemoryUsage(minUsage), C2MemoryUsage(maxUsage)
      };
      mTraits = std::make_shared<Traits>(traits);
+diff --git a/media/codec2/vndk/C2Store.cpp b/media/codec2/vndk/C2Store.cpp
+index d16527ee6f..bb836b5995 100644
+--- a/media/codec2/vndk/C2Store.cpp
++++ b/media/codec2/vndk/C2Store.cpp
+@@ -925,8 +925,8 @@ C2PlatformComponentStore::C2PlatformComponentStore()
+     emplace("libcodec2_soft_amrnbenc.so");
+     emplace("libcodec2_soft_amrwbdec.so");
+     emplace("libcodec2_soft_amrwbenc.so");
+-    //emplace("libcodec2_soft_av1dec_aom.so"); // deprecated for the gav1 implementation
+-    emplace("libcodec2_soft_av1dec_gav1.so");
++    emplace("libcodec2_soft_av1dec_aom.so");
++    //emplace("libcodec2_soft_av1dec_gav1.so"); // replaced by SSSE3-accelerated libaom
+     emplace("libcodec2_soft_avcdec.so");
+     emplace("libcodec2_soft_avcenc.so");
+     emplace("libcodec2_soft_flacdec.so");
 diff --git a/media/libaudiohal/FactoryHalHidl.cpp b/media/libaudiohal/FactoryHalHidl.cpp
 index 5985ef03ac..b156e0ff18 100644
 --- a/media/libaudiohal/FactoryHalHidl.cpp
@@ -72,6 +141,22 @@ index 8be961c9fe..de35f7097c 100644
                     };
          }();
      static std::array<char const*, 5> const cPaths = {
+diff --git a/media/libstagefright/codecs/on2/dec/SoftVPX.cpp b/media/libstagefright/codecs/on2/dec/SoftVPX.cpp
+index 0f2ff1730f..ea31b7fb01 100644
+--- a/media/libstagefright/codecs/on2/dec/SoftVPX.cpp
++++ b/media/libstagefright/codecs/on2/dec/SoftVPX.cpp
+@@ -110,6 +110,11 @@ status_t SoftVPX::initDecoder() {
+         return UNKNOWN_ERROR;
+     }
+ 
++    if (mMode == MODE_VP9) {
++        vpx_codec_control((vpx_codec_ctx_t *)mCtx, VP9D_SET_ROW_MT, 1);
++        vpx_codec_control((vpx_codec_ctx_t *)mCtx, VP9D_SET_LOOP_FILTER_OPT, 1);
++    }
++
+     return OK;
+ }
+ 
 diff --git a/media/libstagefright/omx/OMXNodeInstance.cpp b/media/libstagefright/omx/OMXNodeInstance.cpp
 index d996e1a085..7e32cff136 100644
 --- a/media/libstagefright/omx/OMXNodeInstance.cpp
@@ -138,3 +223,18 @@ index 764fdc33c0..430f2ff4a4 100644
  }
  
  status_t AudioFlinger::setAudioHalPids(const std::vector<pid_t>& pids) {
+diff --git a/services/mediacodec/registrant/Android.bp b/services/mediacodec/registrant/Android.bp
+index 0441cfacd2..4d91a583e4 100644
+--- a/services/mediacodec/registrant/Android.bp
++++ b/services/mediacodec/registrant/Android.bp
+@@ -45,8 +45,8 @@ cc_library_shared {
+         "libcodec2_soft_opusenc",
+         "libcodec2_soft_vp8dec",
+         "libcodec2_soft_vp9dec",
+-        // "libcodec2_soft_av1dec_aom",  // replaced by the gav1 implementation
+-        "libcodec2_soft_av1dec_gav1",
++        "libcodec2_soft_av1dec_aom",
++        // "libcodec2_soft_av1dec_gav1",  // replaced by SSSE3-accelerated libaom
+         "libcodec2_soft_vp8enc",
+         "libcodec2_soft_vp9enc",
+         "libcodec2_soft_rawdec",
