@@ -30,6 +30,24 @@ Unified device tree, Linux 3.10 Clovertrail kernel, proprietary vendor blobs, an
 
 ---
 
+## Not Working / Known Issues
+
+- **SELinux:** Currently running in `permissive` mode (`androidboot.selinux=permissive`).
+- **VoLTE / IMS:** Not supported on this platform/modem.
+- **5 GHz Wi-Fi:** Hardware (`BCM43362`) is 2.4 GHz only (`config_wifi_dual_band_support=false`).
+- **GPU `gburst` 533 MHz Boost:** Not fused on Atom Z2560 silicon (`PWRGT_STS_BURST_SUPPORT_PRESENT_BIT` absent; GPU runs at 400 MHz).
+
+---
+
+## Planned
+
+- **SELinux Enforcing:** Resolve remaining legacy HAL/vendor denials and switch to `enforcing`.
+- **UI & Compositor Polish:** Further reduce remaining SurfaceFlinger/SystemUI frame jank and app launch latency.
+- **Standby & Battery Tuning:** Long-term `S0i3` residency profiling and kernel wakelock reductions.
+- **OTA / Prebuilt Releases:** Clean tagged builds and release notes once daily-driver stability is finalized.
+
+---
+
 ## Key Port Highlights & Optimizations
 
 - **SGX544MP2 & SurfaceFlinger Pipeline Tuning**
