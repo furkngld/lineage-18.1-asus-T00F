@@ -193,10 +193,46 @@ index 1e505801c2c..993558dfce9 100644
          insets = new Rect(snapshot.getContentInsets());
          orientation = snapshot.getOrientation();
 diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/StatusBar.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/StatusBar.java
-index ebbefbe4524..3877733a68d 100644
+index ebbefbe4524..294c2b18ac9 100644
 --- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/StatusBar.java
 +++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/StatusBar.java
-@@ -2906,8 +2906,10 @@ public class StatusBar extends SystemUI implements DemoMode,
+@@ -2176,6 +2176,9 @@ public class StatusBar extends SystemUI implements DemoMode,
+         }
+     }
+ 
++    private static final long TRIM_MEMORY_DELAY_MS = 10_000L;
++    private final Runnable mTrimMemoryRunnable = this::trimMemoryIfStillHidden;
++
+     void makeExpandedVisible(boolean force) {
+         if (SPEW) Log.d(TAG, "Make expanded visible: expanded visible=" + mExpandedVisible);
+         if (!force && (mExpandedVisible || !mCommandQueue.panelsEnabled())) {
+@@ -2183,6 +2186,7 @@ public class StatusBar extends SystemUI implements DemoMode,
+         }
+ 
+         mExpandedVisible = true;
++        mHandler.removeCallbacks(mTrimMemoryRunnable);
+ 
+         // Expand the window to encompass the full screen in anticipation of the drag.
+         // This is only possible to do atomically because the status bar is at the top of the screen!
+@@ -2327,9 +2331,16 @@ public class StatusBar extends SystemUI implements DemoMode,
+                 mDisplayId,
+                 mNotificationPanelViewController.hideStatusBarIconsWhenExpanded() /* animate */);
+ 
++        // Defer trimming graphics memory until the shade stays closed for 10s so
++        // collapsing doesn't stall the main thread or force immediate texture rebuilds.
++        mHandler.removeCallbacks(mTrimMemoryRunnable);
++        mHandler.postDelayed(mTrimMemoryRunnable, TRIM_MEMORY_DELAY_MS);
++    }
++
++    private void trimMemoryIfStillHidden() {
+         // Trimming will happen later if Keyguard is showing - doing it here might cause a jank in
+         // the bouncer appear animation.
+-        if (!mStatusBarKeyguardViewManager.isShowing()) {
++        if (!mExpandedVisible && !mStatusBarKeyguardViewManager.isShowing()) {
+             WindowManagerGlobal.getInstance().trimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN);
+         }
+     }
+@@ -2906,8 +2917,10 @@ public class StatusBar extends SystemUI implements DemoMode,
  
          final boolean afterKeyguardGone = mActivityIntentHelper.wouldLaunchResolverActivity(
                  intent, mLockscreenUserManager.getCurrentUserId());
@@ -208,6 +244,62 @@ index ebbefbe4524..3877733a68d 100644
              intent.setFlags(
                      Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
              intent.addFlags(flags);
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/policy/Clock.java b/packages/SystemUI/src/com/android/systemui/statusbar/policy/Clock.java
+index 3b685b0419e..918fd1a50fa 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/policy/Clock.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/policy/Clock.java
+@@ -30,8 +30,10 @@ import android.os.Handler;
+ import android.os.Parcelable;
+ import android.os.SystemClock;
+ import android.os.UserHandle;
++import android.text.Layout;
+ import android.text.Spannable;
+ import android.text.SpannableStringBuilder;
++import android.text.TextUtils;
+ import android.text.format.DateFormat;
+ import android.text.style.CharacterStyle;
+ import android.text.style.RelativeSizeSpan;
+@@ -107,6 +109,8 @@ public class Clock extends TextView implements DemoMode, Tunable, CommandQueue.C
+     private int mAmPmStyle = AM_PM_STYLE_GONE;
+     private final boolean mShowDark;
+     private boolean mShowSeconds;
++    // Set while setText() runs for a new time of the same width, see updateClock()
++    private boolean mSkipRelayout;
+     private Handler mSecondsHandler;
+ 
+     /**
+@@ -319,10 +323,30 @@ public class Clock extends TextView implements DemoMode, Tunable, CommandQueue.C
+     final void updateClock() {
+         if (mDemoMode || mCalendar == null) return;
+         mCalendar.setTimeInMillis(System.currentTimeMillis());
+-        setText(getSmallTime());
++        CharSequence smallTime = getSmallTime();
++        if (!TextUtils.equals(smallTime, getText())) {
++            // Skip full-window relayout when the updated time has identical width.
++            mSkipRelayout = isLaidOut() && !isLayoutRequested()
++                    && Layout.getDesiredWidth(smallTime, getPaint())
++                            == Layout.getDesiredWidth(getText(), getPaint());
++            try {
++                setText(smallTime);
++            } finally {
++                mSkipRelayout = false;
++            }
++        }
+         setContentDescription(mContentDescriptionFormat.format(mCalendar.getTime()));
+     }
+ 
++    @Override
++    public void requestLayout() {
++        if (mSkipRelayout) {
++            invalidate();
++            return;
++        }
++        super.requestLayout();
++    }
++
+     @Override
+     public void onTuningChanged(String key, String newValue) {
+         if (CLOCK_SECONDS.equals(key)) {
 diff --git a/services/core/java/com/android/server/WiredAccessoryManager.java b/services/core/java/com/android/server/WiredAccessoryManager.java
 index e4600330f2e..1fbb8915b53 100644
 --- a/services/core/java/com/android/server/WiredAccessoryManager.java
@@ -227,10 +319,48 @@ index e4600330f2e..1fbb8915b53 100644
              updateBit(maskAndState, BIT_LINEOUT, status,"LINE-OUT") ;
              if (LOG) Slog.v(TAG, "mask " + maskAndState[0] + " state " + maskAndState[1]);
              return Pair.create(maskAndState[0],maskAndState[1]);
+diff --git a/services/core/java/com/android/server/display/ColorFade.java b/services/core/java/com/android/server/display/ColorFade.java
+index ec2b0c0a683..7214ac42864 100644
+--- a/services/core/java/com/android/server/display/ColorFade.java
++++ b/services/core/java/com/android/server/display/ColorFade.java
+@@ -338,10 +338,12 @@ final class ColorFade {
+                 destroyScreenshotTexture();
+                 destroyGLShaders();
+                 destroyGLBuffers();
+-                destroyEglSurface();
+             } finally {
+                 detachEglContext();
+             }
++            // Destroy the EGL surface only after detaching the context so legacy
++            // drivers (e.g. PowerVR SGX544MP2) release dequeued buffers cleanly.
++            destroyEglSurface();
+             // This is being called with no active context so shouldn't be
+             // needed but is safer to not change for now.
+             GLES20.glFlush();
 diff --git a/services/core/java/com/android/server/display/DisplayPowerController.java b/services/core/java/com/android/server/display/DisplayPowerController.java
 index f77f0e302aa..4fc5a998954 100644
 --- a/services/core/java/com/android/server/display/DisplayPowerController.java
 +++ b/services/core/java/com/android/server/display/DisplayPowerController.java
 @@ -533,7 +533,8 @@ final class DisplayPowerController implements AutomaticBrightnessController.Call
              }
-   
+         }
+ 
+-        mColorFadeEnabled = !ActivityManager.isLowRamDeviceStatic();
++        mColorFadeEnabled = !ActivityManager.isLowRamDeviceStatic()
++                && !SystemProperties.getBoolean("ro.display.disable_color_fade", false);
+         mColorFadeFadesConfig = resources.getBoolean(
+                 com.android.internal.R.bool.config_animateScreenLights);
+ 
+diff --git a/services/core/java/com/android/server/policy/PhoneWindowManager.java b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+index 28724e2ebe9..00c36ded1b5 100644
+--- a/services/core/java/com/android/server/policy/PhoneWindowManager.java
++++ b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+@@ -360,7 +360,7 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+     }
+ 
+     /** Amount of time (in milliseconds) to wait for windows drawn before powering on. */
+-    static final int WAITING_FOR_DRAWN_TIMEOUT = 1000;
++    static final int WAITING_FOR_DRAWN_TIMEOUT = 150;
+ 
+     /** Amount of time (in milliseconds) a toast window can be shown. */
+     public static final int TOAST_WINDOW_TIMEOUT = 3500; // 3.5 seconds

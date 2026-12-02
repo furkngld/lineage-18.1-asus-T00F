@@ -237,3 +237,26 @@ index d20bd7a89..b09563b64 100644
      mMapper = std::make_unique<const Gralloc4Mapper>();
      if (mMapper->isLoaded()) {
          mMapperVersion = Version::GRALLOC_4;
+diff --git a/services/surfaceflinger/main_surfaceflinger.cpp b/services/surfaceflinger/main_surfaceflinger.cpp
+index 2b8424c98..aae8c7b97 100644
+--- a/services/surfaceflinger/main_surfaceflinger.cpp
++++ b/services/surfaceflinger/main_surfaceflinger.cpp
+@@ -32,6 +32,7 @@
+ #include <configstore/Utils.h>
+ #include <displayservice/DisplayService.h>
+ #include <errno.h>
++#include <malloc.h>
+ #include <hidl/LegacySupport.h>
+ #include <processgroup/sched_policy.h>
+ #include "SurfaceFlinger.h"
+@@ -80,6 +81,10 @@ static status_t startDisplayService() {
+ int main(int, char**) {
+     signal(SIGPIPE, SIG_IGN);
+ 
++    // Keep freed page-sized buffers for a second instead of returning them
++    // immediately on every frame (avoids repeated mmap/prctl/munmap churn).
++    mallopt(M_DECAY_TIME, 1);
++
+     hardware::configureRpcThreadpool(1 /* maxThreads */,
+             false /* callerWillJoin */);
+ 

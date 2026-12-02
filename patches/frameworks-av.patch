@@ -321,6 +321,48 @@ index 764fdc33c0..430f2ff4a4 100644
  }
  
  status_t AudioFlinger::setAudioHalPids(const std::vector<pid_t>& pids) {
+diff --git a/services/mediacodec/main_codecservice.cpp b/services/mediacodec/main_codecservice.cpp
+index 6a82b1b6b8..6aca6d3e7f 100644
+--- a/services/mediacodec/main_codecservice.cpp
++++ b/services/mediacodec/main_codecservice.cpp
+@@ -27,6 +27,7 @@
+ #include <media/stagefright/omx/1.0/OmxStore.h>
+ 
+ #include <dlfcn.h>
++#include <malloc.h>
+ 
+ using namespace android;
+ 
+@@ -41,6 +42,8 @@ int main(int argc __unused, char** argv)
+     strcpy(argv[0], "media.codec");
+     LOG(INFO) << "mediacodecservice starting";
+     signal(SIGPIPE, SIG_IGN);
++    // Keep freed per-frame OMX buffers for a second instead of unmapping immediately.
++    mallopt(M_DECAY_TIME, 1);
+     SetUpMinijail(kSystemSeccompPolicyPath, kVendorSeccompPolicyPath);
+ 
+     android::ProcessState::initWithDriver("/dev/vndbinder");
+diff --git a/services/mediacodec/main_swcodecservice.cpp b/services/mediacodec/main_swcodecservice.cpp
+index d91b7887a4..4c06227369 100644
+--- a/services/mediacodec/main_swcodecservice.cpp
++++ b/services/mediacodec/main_swcodecservice.cpp
+@@ -16,6 +16,7 @@
+ */
+ 
+ #include <android-base/logging.h>
++#include <malloc.h>
+ 
+ // from LOCAL_C_INCLUDES
+ #include "minijail.h"
+@@ -37,6 +38,8 @@ int main(int argc __unused, char** argv)
+ {
+     LOG(INFO) << "media swcodec service starting";
+     signal(SIGPIPE, SIG_IGN);
++    // Keep freed per-frame codec buffers for a second instead of unmapping immediately.
++    mallopt(M_DECAY_TIME, 1);
+     SetUpMinijail(kSystemSeccompPolicyPath, kVendorSeccompPolicyPath);
+     strcpy(argv[0], "media.swcodec");
+ 
 diff --git a/services/mediacodec/registrant/Android.bp b/services/mediacodec/registrant/Android.bp
 index 0441cfacd2..4d91a583e4 100644
 --- a/services/mediacodec/registrant/Android.bp
