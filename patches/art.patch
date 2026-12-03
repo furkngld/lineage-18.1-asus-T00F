@@ -1,5 +1,5 @@
 diff --git a/libnativebridge/native_bridge.cc b/libnativebridge/native_bridge.cc
-index b24d14ade2..33a6a924ea 100644
+index b24d14ade2..2ed01112d5 100644
 --- a/libnativebridge/native_bridge.cc
 +++ b/libnativebridge/native_bridge.cc
 @@ -19,6 +19,7 @@
@@ -32,7 +32,7 @@ index b24d14ade2..33a6a924ea 100644
  
  // Code cache directory (relative to the application private directory)
  // Ideally we'd like to call into framework to retrieve this name. However that's considered an
-@@ -200,6 +208,694 @@ static void CloseNativeBridge(bool with_error) {
+@@ -200,6 +208,894 @@ static void CloseNativeBridge(bool with_error) {
    ReleaseAppCodeCacheDir();
  }
  
@@ -184,8 +184,201 @@ index b24d14ade2..33a6a924ea 100644
 +  return true;
 +}
 +
++static uint32_t ElfSysvHash(const char* name) {
++  uint32_t h = 0;
++  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(name); *p != 0; ++p) {
++    h = (h << 4) + *p;
++    uint32_t g = h & 0xf0000000u;
++    if (g != 0) {
++      h ^= (g >> 24);
++    }
++    h &= ~g;
++  }
++  return h;
++}
++
++// Houdini 6.1.2's ARM libc.so (API 23) defines only LIBC and LIBC_PRIVATE.
++// Modern NDK ARMv7 libraries reference __aeabi_mem*@LIBC_N (and LIBC_O/P/Q/R).
++// Remap any LIBC_<API> verneed entries (except LIBC_PRIVATE) to LIBC with
++// VER_FLG_WEAK and set matching .gnu.version entries to VER_NDX_GLOBAL (1) so
++// Houdini's ARM linker resolves them against libc.so's exported symbols.
++static void PatchArmElfLibcVersions(const std::string& elf_path) {
++  int fd = TEMP_FAILURE_RETRY(open(elf_path.c_str(), O_RDWR | O_CLOEXEC));
++  if (fd < 0) {
++    return;
++  }
++  struct ScopedFd {
++    int fd;
++    explicit ScopedFd(int f) : fd(f) {}
++    ~ScopedFd() {
++      if (fd >= 0) close(fd);
++    }
++  } fd_guard(fd);
++
++  struct stat st;
++  if (fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(Elf32_Ehdr))) {
++    return;
++  }
++  Elf32_Ehdr ehdr;
++  if (!PreadAll(fd, &ehdr, sizeof(ehdr), 0)) {
++    return;
++  }
++  if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
++      ehdr.e_ident[EI_CLASS] != ELFCLASS32 ||
++      ehdr.e_machine != EM_ARM ||
++      ehdr.e_phnum == 0 || ehdr.e_phnum > 64 ||
++      ehdr.e_phentsize != sizeof(Elf32_Phdr)) {
++    return;
++  }
++
++  std::vector<Elf32_Phdr> phdrs(ehdr.e_phnum);
++  if (!PreadAll(fd, phdrs.data(), phdrs.size() * sizeof(Elf32_Phdr),
++                static_cast<off_t>(ehdr.e_phoff))) {
++    return;
++  }
++  auto vaddr_to_off = [&](uint32_t vaddr, off_t* out_off) -> bool {
++    for (const Elf32_Phdr& ph : phdrs) {
++      if (ph.p_type == PT_LOAD && vaddr >= ph.p_vaddr && vaddr < ph.p_vaddr + ph.p_filesz) {
++        *out_off = static_cast<off_t>(ph.p_offset + (vaddr - ph.p_vaddr));
++        return true;
++      }
++    }
++    return false;
++  };
++
++  off_t dyn_off = 0;
++  size_t dyn_size = 0;
++  for (const Elf32_Phdr& ph : phdrs) {
++    if (ph.p_type == PT_DYNAMIC) {
++      dyn_off = static_cast<off_t>(ph.p_offset);
++      dyn_size = ph.p_filesz;
++      break;
++    }
++  }
++  if (dyn_size == 0 || dyn_size > 1024u * 1024u) {
++    return;
++  }
++
++  std::vector<Elf32_Dyn> dyns(dyn_size / sizeof(Elf32_Dyn));
++  if (!PreadAll(fd, dyns.data(), dyns.size() * sizeof(Elf32_Dyn), dyn_off)) {
++    return;
++  }
++
++  uint32_t strtab_vaddr = 0, strsz = 0, versym_vaddr = 0, verneed_vaddr = 0, verneed_num = 0;
++  for (const Elf32_Dyn& d : dyns) {
++    if (d.d_tag == DT_NULL) break;
++    if (d.d_tag == DT_STRTAB) strtab_vaddr = d.d_un.d_ptr;
++    else if (d.d_tag == DT_STRSZ) strsz = d.d_un.d_val;
++    else if (d.d_tag == DT_VERSYM) versym_vaddr = d.d_un.d_ptr;
++    else if (d.d_tag == DT_VERNEED) verneed_vaddr = d.d_un.d_ptr;
++    else if (d.d_tag == DT_VERNEEDNUM) verneed_num = d.d_un.d_val;
++  }
++  if (strtab_vaddr == 0 || strsz == 0 || strsz > 4u * 1024u * 1024u ||
++      versym_vaddr == 0 || verneed_vaddr == 0 || verneed_num == 0 || verneed_num > 64) {
++    return;
++  }
++
++  off_t strtab_off = 0, versym_off = 0, verneed_off = 0;
++  if (!vaddr_to_off(strtab_vaddr, &strtab_off) ||
++      !vaddr_to_off(versym_vaddr, &versym_off) ||
++      !vaddr_to_off(verneed_vaddr, &verneed_off) ||
++      strtab_off + static_cast<off_t>(strsz) > st.st_size) {
++    return;
++  }
++
++  std::string strtab(strsz, '\0');
++  if (!PreadAll(fd, &strtab[0], strsz, strtab_off)) {
++    return;
++  }
++
++  uint32_t libc_str_off = 0;
++  bool has_libc_str = false;
++  std::unordered_set<uint16_t> bad_ver_indices;
++  std::vector<off_t> bad_aux_offsets;
++
++  off_t cur_vn = verneed_off;
++  for (uint32_t i = 0; i < verneed_num; ++i) {
++    Elf32_Verneed vn;
++    if (!PreadAll(fd, &vn, sizeof(vn), cur_vn)) {
++      return;
++    }
++    off_t cur_aux = cur_vn + static_cast<off_t>(vn.vn_aux);
++    for (uint16_t j = 0; j < vn.vn_cnt; ++j) {
++      Elf32_Vernaux vna;
++      if (!PreadAll(fd, &vna, sizeof(vna), cur_aux)) {
++        return;
++      }
++      if (vna.vna_name < strsz) {
++        const char* vname = strtab.c_str() + vna.vna_name;
++        if (strcmp(vname, "LIBC") == 0) {
++          libc_str_off = vna.vna_name;
++          has_libc_str = true;
++        } else if (strncmp(vname, "LIBC_", 5) == 0 && strcmp(vname, "LIBC_PRIVATE") != 0) {
++          bad_ver_indices.insert(vna.vna_other & 0x7fffu);
++          bad_aux_offsets.push_back(cur_aux);
++        }
++      }
++      if (vna.vna_next == 0) break;
++      cur_aux += static_cast<off_t>(vna.vna_next);
++    }
++    if (vn.vn_next == 0) break;
++    cur_vn += static_cast<off_t>(vn.vn_next);
++  }
++
++  if (bad_ver_indices.empty()) {
++    return;
++  }
++
++  // Remap LIBC_<API> vernaux entries to LIBC (or mark WEAK if LIBC string absent).
++  uint32_t libc_hash = ElfSysvHash("LIBC");
++  for (off_t aux_off : bad_aux_offsets) {
++    Elf32_Vernaux vna;
++    if (!PreadAll(fd, &vna, sizeof(vna), aux_off)) {
++      continue;
++    }
++    vna.vna_flags |= 2u;  // VER_FLG_WEAK
++    if (has_libc_str) {
++      vna.vna_hash = libc_hash;
++      vna.vna_name = libc_str_off;
++    }
++    (void)TEMP_FAILURE_RETRY(pwrite(fd, &vna, sizeof(vna), aux_off));
++  }
++
++  // Find SHT_GNU_versym size from section headers to rewrite matching entries to VER_NDX_GLOBAL (1).
++  size_t nsyms = 0;
++  if (ehdr.e_shoff != 0 && ehdr.e_shnum > 0 && ehdr.e_shnum < 1024 &&
++      ehdr.e_shentsize == sizeof(Elf32_Shdr)) {
++    std::vector<Elf32_Shdr> shdrs(ehdr.e_shnum);
++    if (PreadAll(fd, shdrs.data(), shdrs.size() * sizeof(Elf32_Shdr),
++                 static_cast<off_t>(ehdr.e_shoff))) {
++      for (const Elf32_Shdr& sh : shdrs) {
++        if (sh.sh_type == 0x6fffffffu) {  // SHT_GNU_versym
++          nsyms = sh.sh_size / sizeof(uint16_t);
++          break;
++        }
++      }
++    }
++  }
++  if (nsyms > 0 && versym_off + static_cast<off_t>(nsyms * sizeof(uint16_t)) <= st.st_size) {
++    std::vector<uint16_t> versym(nsyms);
++    if (PreadAll(fd, versym.data(), nsyms * sizeof(uint16_t), versym_off)) {
++      bool changed = false;
++      for (size_t i = 0; i < nsyms; ++i) {
++        if (bad_ver_indices.count(versym[i] & 0x7fffu) != 0) {
++          versym[i] = 1u;  // VER_NDX_GLOBAL
++          changed = true;
++        }
++      }
++      if (changed) {
++        (void)TEMP_FAILURE_RETRY(pwrite(fd, versym.data(), nsyms * sizeof(uint16_t), versym_off));
++      }
++    }
++  }
++}
++
 +// Extracts an uncompressed (STORED) native library referenced via "<apk>!/<inner>"
-+// into <app_code_cache_dir>/nb_libs/<hash>/<soname> so Houdini v2 can open() it.
++// into <app_code_cache_dir>/nb_libs/<apk_dir_hash>_v2/<soname> so Houdini v2 can open() it
++// alongside sibling DT_NEEDED libraries from the same APK directory.
 +static std::string ExtractFromApkIfNeeded(const std::string& zip_spec) {
 +  size_t bang = zip_spec.find("!/");
 +  if (bang == std::string::npos) {
@@ -300,7 +493,8 @@ index b24d14ade2..33a6a924ea 100644
 +  if (!EnsureDirExists(base_dir)) {
 +    return std::string();
 +  }
-+  std::string entry_dir = base_dir + "/" + HexHash64(zip_spec);
++  std::string dir_key = apk_path + "!/" + DirnameOf(inner_path);
++  std::string entry_dir = base_dir + "/" + HexHash64(dir_key) + "_v2";
 +  if (!EnsureDirExists(entry_dir)) {
 +    return std::string();
 +  }
@@ -346,6 +540,10 @@ index b24d14ade2..33a6a924ea 100644
 +    remaining -= static_cast<uint32_t>(chunk);
 +  }
 +  close(out_fd);
++
++  if (write_ok) {
++    PatchArmElfLibcVersions(tmp_path);
++  }
 +
 +  if (!write_ok || chmod(tmp_path.c_str(), 0700) != 0 ||
 +      rename(tmp_path.c_str(), dst_path.c_str()) != 0) {
@@ -588,7 +786,9 @@ index b24d14ade2..33a6a924ea 100644
 +    }
 +    if (!dep_resolved.empty()) {
 +      PreloadLocalNeededLibs(dep_resolved, dep_source, bridge_ns, visited);
-+      (void)g_v2_real.loadLibrary(dep_resolved.c_str(), RTLD_NOW | RTLD_GLOBAL);
++      if (g_v2_real.loadLibrary(dep_resolved.c_str(), RTLD_NOW | RTLD_GLOBAL) == nullptr) {
++        ALOGW("Houdini v2 preload failed for %s", dep_resolved.c_str());
++      }
 +    }
 +  }
 +}
@@ -727,7 +927,7 @@ index b24d14ade2..33a6a924ea 100644
  bool LoadNativeBridge(const char* nb_library_filename,
                        const NativeBridgeRuntimeCallbacks* runtime_cbs) {
    // We expect only one place that calls LoadNativeBridge: Runtime::Init. At that point we are not
-@@ -229,6 +925,43 @@ bool LoadNativeBridge(const char* nb_library_filename,
+@@ -229,6 +1125,43 @@ bool LoadNativeBridge(const char* nb_library_filename,
          callbacks = reinterpret_cast<NativeBridgeCallbacks*>(dlsym(handle,
                                                                     kNativeBridgeInterfaceSymbol));
          if (callbacks != nullptr) {
@@ -771,7 +971,7 @@ index b24d14ade2..33a6a924ea 100644
            if (isCompatibleWith(NAMESPACE_VERSION)) {
              // Store the handle for later.
              native_bridge_handle = handle;
-@@ -276,9 +1009,11 @@ bool PreInitializeNativeBridge(const char* app_data_dir_in, const char* instruct
+@@ -276,9 +1209,11 @@ bool PreInitializeNativeBridge(const char* app_data_dir_in, const char* instruct
      const size_t len = strlen(app_data_dir_in) + strlen(kCodeCacheDir) + 2;  // '\0' + '/'
      app_code_cache_dir = new char[len];
      snprintf(app_code_cache_dir, len, "%s/%s", app_data_dir_in, kCodeCacheDir);

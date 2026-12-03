@@ -214,7 +214,6 @@ on shutdown
     write /sys/devices/virtual/misc/watchdog/shutdown_ongoing 1
 
 on property:sys.powerctl=shutdown*
-    write /sys/class/backlight/psb-bl/brightness 0
     write /sys/devices/virtual/misc/watchdog/shutdown_ongoing 1
 
 on property:sys.powerctl=reboot*
