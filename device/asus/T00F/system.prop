@@ -2,8 +2,8 @@
 cm.updater.uri=https://raw.githubusercontent.com/VTEK-TEAM/CMupdater_API/cm-14.1/T00F.json
 
 # PowerVR SGX544MP2 (DDK 1.12) & HWUI / SurfaceFlinger fixes
-debug.hwui.use_partial_updates=false
-debug.hwui.render_dirty_regions=false
+debug.hwui.use_partial_updates=true
+debug.hwui.render_dirty_regions=true
 debug.hwui.use_buffer_age=false
 ro.hwui.disable_hardware_bitmaps=true
 ro.surface_flinger.use_color_management=false
@@ -11,8 +11,8 @@ ro.surface_flinger.has_HDR_display=false
 ro.surface_flinger.supports_background_blur=0
 debug.sf.enable_gl_backpressure=0
 debug.sf.luma_sampling=0
-debug.sf.early_phase_offset_ns=10000000
-debug.sf.early_gl_phase_offset_ns=9000000
+debug.sf.early_phase_offset_ns=2000000
+debug.sf.early_gl_phase_offset_ns=2000000
 debug.sf.early_app_phase_offset_ns=1000000
 debug.sf.early_gl_app_phase_offset_ns=1000000
 debug.sf.latch_unsignaled=1
@@ -36,6 +36,8 @@ pm.dexopt.first-boot=speed
 pm.dexopt.boot=speed
 pm.dexopt.install=speed
 pm.dexopt.bg-dexopt=speed
+ro.dalvik.vm.isa.arm=x86
+ro.dalvik.vm.isa.arm.features=default
 debug.stagefright.ccodec=4
 ro.rebootchargermode=false
 
