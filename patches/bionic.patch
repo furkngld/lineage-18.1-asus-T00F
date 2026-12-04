@@ -1,3 +1,55 @@
+diff --git a/libc/bionic/pthread_internal.h b/libc/bionic/pthread_internal.h
+index 1f055f59e..67019cf2a 100644
+--- a/libc/bionic/pthread_internal.h
++++ b/libc/bionic/pthread_internal.h
+@@ -194,8 +194,14 @@ static inline __always_inline pthread_internal_t* __get_thread() {
+   return static_cast<pthread_internal_t*>(__get_tls()[TLS_SLOT_THREAD_ID]);
+ }
+ 
++__LIBC_HIDDEN__ bionic_tls* __bionic_alloc_fallback_tls();
++
+ static inline __always_inline bionic_tls& __get_bionic_tls() {
+-  return *static_cast<bionic_tls*>(__get_tls()[TLS_SLOT_BIONIC_TLS]);
++  bionic_tls* tls = static_cast<bionic_tls*>(__get_tls()[TLS_SLOT_BIONIC_TLS]);
++  if (__predict_false(tls == nullptr)) {
++    return *__bionic_alloc_fallback_tls();
++  }
++  return *tls;
+ }
+ 
+ static inline __always_inline TlsDtv* __get_tcb_dtv(bionic_tcb* tcb) {
+diff --git a/libc/bionic/pthread_key.cpp b/libc/bionic/pthread_key.cpp
+index 53f0f1179..cd21b64be 100644
+--- a/libc/bionic/pthread_key.cpp
++++ b/libc/bionic/pthread_key.cpp
+@@ -29,11 +29,27 @@
+ #include <errno.h>
+ #include <pthread.h>
+ #include <stdatomic.h>
++#include <sys/mman.h>
+ 
+ #include "private/bionic_defs.h"
+ #include "private/bionic_tls.h"
+ #include "pthread_internal.h"
+ 
++static bionic_tls g_emergency_fallback_tls;
++
++// Legacy native-bridge translators (e.g. Houdini 6.1.2) spawn internal worker
++// threads via raw clone() with a Marshmallow-era TCB where TLS_SLOT_BIONIC_TLS
++// is NULL. Lazily map a per-thread bionic_tls so pthread_setspecific() and
++// other bionic_tls users do not dereference NULL on those threads.
++__LIBC_HIDDEN__ bionic_tls* __bionic_alloc_fallback_tls() {
++  void* mem = mmap(nullptr, sizeof(bionic_tls), PROT_READ | PROT_WRITE,
++                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  bionic_tls* tls = (mem != MAP_FAILED) ? static_cast<bionic_tls*>(mem)
++                                        : &g_emergency_fallback_tls;
++  __get_tls()[TLS_SLOT_BIONIC_TLS] = tls;
++  return tls;
++}
++
+ typedef void (*key_destructor_t)(void*);
+ 
+ #define SEQ_KEY_IN_USE_BIT     0
 diff --git a/libm/Android.bp b/libm/Android.bp
 index 1c4fe551a..a489f94cc 100644
 --- a/libm/Android.bp
