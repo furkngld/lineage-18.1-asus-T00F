@@ -46,14 +46,14 @@ on property:sys.boot_completed=1
     # Balanced performance + battery interactive tuning for Atom Z2560 (800/933/1333/1600 MHz):
     # Intermediate OPPs (933/1333 MHz) handle UI/scrolling efficiently; heavy load/launch scales to 1600 MHz.
     write /sys/devices/system/cpu/cpufreq/interactive/hispeed_freq 1333000
-    write /sys/devices/system/cpu/cpufreq/interactive/go_hispeed_load 85
-    write /sys/devices/system/cpu/cpufreq/interactive/target_loads "72 933000:80 1333000:86 1600000:92"
-    write /sys/devices/system/cpu/cpufreq/interactive/above_hispeed_delay "20000 1333000:40000"
+    write /sys/devices/system/cpu/cpufreq/interactive/go_hispeed_load 80
+    write /sys/devices/system/cpu/cpufreq/interactive/target_loads "70 933000:78 1333000:84 1600000:90"
+    write /sys/devices/system/cpu/cpufreq/interactive/above_hispeed_delay "15000 1333000:25000"
     write /sys/devices/system/cpu/cpufreq/interactive/timer_rate 20000
     write /sys/devices/system/cpu/cpufreq/interactive/min_sample_time 20000
     write /sys/devices/system/cpu/cpufreq/interactive/timer_slack 80000
     write /sys/devices/system/cpu/cpufreq/interactive/boostpulse_duration 600000
-    write /sys/devices/system/cpu/cpufreq/interactive/touchboost_freq 1333000
+    write /sys/devices/system/cpu/cpufreq/interactive/touchboost_freq 1600000
     write /sys/devices/system/cpu/cpufreq/interactive/touchboostpulse_duration 120000
     write /sys/devices/system/cpu/cpufreq/interactive/io_is_busy 1
 
