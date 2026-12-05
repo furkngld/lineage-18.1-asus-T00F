@@ -1,16 +1,31 @@
 diff --git a/IPCThreadState.cpp b/IPCThreadState.cpp
-index 2f4464d..fd1423a 100644
+index 2f4464d..ca4e6a4 100644
 --- a/IPCThreadState.cpp
 +++ b/IPCThreadState.cpp
-@@ -558,7 +558,10 @@ void IPCThreadState::joinThreadPool(bool isMain)
+@@ -558,7 +558,13 @@ void IPCThreadState::joinThreadPool(bool isMain)
          // now get the next command to be processed, waiting if necessary
          result = getAndExecuteCommand();
  
 -        if (result < NO_ERROR && result != TIMED_OUT && result != -ECONNREFUSED && result != -EBADF) {
 +        if (result == -EFAULT) {
-+            ALOGW("getAndExecuteCommand(fd=%d) ignoring transient -EFAULT (-14)", mProcess->mDriverFD);
++            ALOGW("getAndExecuteCommand(fd=%d) ignoring transient -EFAULT (-14), clearing %zu out bytes",
++                  mProcess->mDriverFD, mOut.dataSize());
++            mOut.setDataSize(0);
++            mOut.setDataPosition(0);
 +            result = NO_ERROR;
 +        } else if (result < NO_ERROR && result != TIMED_OUT && result != -ECONNREFUSED && result != -EBADF) {
              LOG_ALWAYS_FATAL("getAndExecuteCommand(fd=%d) returned unexpected error %d, aborting",
                    mProcess->mDriverFD, result);
          }
+@@ -960,6 +966,11 @@ status_t IPCThreadState::talkWithDriver(bool doReceive)
+                         << "), read consumed: " << bwr.read_consumed << endl;
+     }
+ 
++    if (err == -EFAULT && mOut.dataSize() > 0) {
++        mOut.setDataSize(0);
++        mOut.setDataPosition(0);
++    }
++
+     if (err >= NO_ERROR) {
+         if (bwr.write_consumed > 0) {
+             if (bwr.write_consumed < mOut.dataSize())
