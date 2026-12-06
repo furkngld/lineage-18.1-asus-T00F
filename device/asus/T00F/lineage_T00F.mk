@@ -1,6 +1,7 @@
-# Boot animation
+# Boot animation (half-res cuts bootanimation RAM from ~148MB to ~37MB on 720p)
 TARGET_SCREEN_HEIGHT := 1280
 TARGET_SCREEN_WIDTH := 720
+TARGET_BOOTANIMATION_HALF_RES := true
 
 # Build a reduced system image for the constrained T00F system partition.
 T00F_OMIT_OPTIONAL_APPS := true

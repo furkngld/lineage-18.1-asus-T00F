@@ -37,11 +37,11 @@ PRODUCT_PROPERTY_OVERRIDES += \
     persist.device_config.runtime_native.usap_pool_size_min=1 \
     persist.device_config.runtime_native.usap_refill_threshold=1 \
     persist.device_config.runtime_native.usap_pool_refill_delay_ms=1000 \
-    ro.hwui.texture_cache_size=48 \
-    ro.hwui.layer_cache_size=32 \
-    ro.hwui.path_cache_size=16 \
-    ro.hwui.r_buffer_cache_size=8 \
-    ro.hwui.drop_shadow_cache_size=6
+    ro.hwui.texture_cache_size=24 \
+    ro.hwui.layer_cache_size=16 \
+    ro.hwui.path_cache_size=8 \
+    ro.hwui.r_buffer_cache_size=4 \
+    ro.hwui.drop_shadow_cache_size=4
 
 # Keep system_server compact and deduplicate core/VNDK libs to fit the 1259 MiB
 # /system partition while retaining JIT/runtime performance.
@@ -394,8 +394,12 @@ PRODUCT_PACKAGES += \
     libcgpt_static \
     libintel_updater
 
-PRODUCT_AAPT_CONFIG := normal
+# Screen-matched resource filtering for 720x1280 (xhdpi): strip xxhdpi/xxxhdpi/ldpi/mdpi drawables
+PRODUCT_AAPT_CONFIG := normal hdpi xhdpi
 PRODUCT_AAPT_PREF_CONFIG := xhdpi
+PRODUCT_AAPT_PREBUILT_DPI := xhdpi hdpi
+PRODUCT_MINIMIZE_JAVA_DEBUG_INFO := true
+PRODUCT_ART_TARGET_INCLUDE_DEBUG_SYMBOLS := false
 
 PRODUCT_PROPERTY_OVERRIDES += \
     ro.sf.lcd_density=320

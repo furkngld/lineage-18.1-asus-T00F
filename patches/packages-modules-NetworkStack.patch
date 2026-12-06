@@ -1,0 +1,33 @@
+diff --git a/src/com/android/networkstack/netlink/TcpSocketTracker.java b/src/com/android/networkstack/netlink/TcpSocketTracker.java
+index ef33f13a1..2a47fc971 100644
+--- a/src/com/android/networkstack/netlink/TcpSocketTracker.java
++++ b/src/com/android/networkstack/netlink/TcpSocketTracker.java
+@@ -298,13 +298,27 @@ public class TcpSocketTracker {
+         int mark = SocketInfo.INIT_MARK_VALUE;
+         // Get a tcp_info.
+         while (bytes.position() < remainingDataSize) {
++            if (bytes.position() + RoutingAttribute.HEADER_LENGTH > remainingDataSize) {
++                bytes.position(remainingDataSize);
++                break;
++            }
+             final RoutingAttribute rtattr =
+                     new RoutingAttribute(bytes.getShort(), bytes.getShort());
+             final short dataLen = rtattr.getDataLength();
++            if (dataLen < 0
++                    || bytes.position() + NetlinkConstants.alignedLengthOf(dataLen)
++                            > remainingDataSize) {
++                bytes.position(remainingDataSize);
++                break;
++            }
+             if (rtattr.rtaType == RoutingAttribute.INET_DIAG_INFO) {
+                 tcpInfo = TcpInfo.parse(bytes, dataLen);
+             } else if (rtattr.rtaType == RoutingAttribute.INET_DIAG_MARK) {
+-                mark = bytes.getInt();
++                if (dataLen >= Integer.BYTES) {
++                    mark = bytes.getInt();
++                } else {
++                    skipRemainingAttributesBytesAligned(bytes, dataLen);
++                }
+             } else {
+                 // Data provided by kernel will include both valid data and padding data. The data
+                 // len provided from kernel indicates the valid data size. Readers must deduce the
