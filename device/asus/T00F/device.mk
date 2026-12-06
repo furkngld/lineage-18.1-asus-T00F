@@ -22,25 +22,30 @@ DEVICE_PACKAGE_OVERLAYS := \
 PRODUCT_ENFORCE_RRO_TARGETS := \
     framework-res
 
-# Art, Dalvik heap (2GB tuned to eliminate NativeAlloc GC pauses), USAP pool & HWUI caches
+# Art, Dalvik heap (2GB tuned to minimize GC pauses in heavy media apps), USAP pool & HWUI caches
 PRODUCT_PROPERTY_OVERRIDES += \
     ro.config.zram=true \
     dalvik.vm.dex2oat-swap=false \
-    dalvik.vm.heapstartsize=8m \
-    dalvik.vm.heapgrowthlimit=192m \
+    dalvik.vm.dex2oat-threads=2 \
+    dalvik.vm.boot-dex2oat-threads=2 \
+    dalvik.vm.background-dex2oat-threads=1 \
+    dalvik.vm.background-dex2oat-cpu-set=0 \
+    dalvik.vm.dex2oat-cpu-set=0,1 \
+    dalvik.vm.heapstartsize=16m \
+    dalvik.vm.heapgrowthlimit=256m \
     dalvik.vm.heapsize=512m \
     dalvik.vm.heaptargetutilization=0.75 \
-    dalvik.vm.heapminfree=512k \
-    dalvik.vm.heapmaxfree=8m \
+    dalvik.vm.heapminfree=2m \
+    dalvik.vm.heapmaxfree=16m \
     persist.device_config.runtime_native.usap_pool_enabled=true \
     persist.device_config.runtime_native.usap_pool_size_max=3 \
     persist.device_config.runtime_native.usap_pool_size_min=1 \
     persist.device_config.runtime_native.usap_refill_threshold=1 \
     persist.device_config.runtime_native.usap_pool_refill_delay_ms=1000 \
-    ro.hwui.texture_cache_size=24 \
-    ro.hwui.layer_cache_size=16 \
-    ro.hwui.path_cache_size=8 \
-    ro.hwui.r_buffer_cache_size=4 \
+    ro.hwui.texture_cache_size=40 \
+    ro.hwui.layer_cache_size=28 \
+    ro.hwui.path_cache_size=12 \
+    ro.hwui.r_buffer_cache_size=6 \
     ro.hwui.drop_shadow_cache_size=4
 
 # Keep system_server compact and deduplicate core/VNDK libs to fit the 1259 MiB
