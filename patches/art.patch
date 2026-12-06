@@ -983,6 +983,34 @@ index b24d14ade2..2ed01112d5 100644
    }
  
    // Bind-mount /system/lib{,64}/<isa>/cpuinfo to /proc/cpuinfo.
+diff --git a/libnativeloader/native_loader.cpp b/libnativeloader/native_loader.cpp
+index 988e8a841c..c8762d83a9 100644
+--- a/libnativeloader/native_loader.cpp
++++ b/libnativeloader/native_loader.cpp
+@@ -148,7 +148,22 @@ void* OpenNativeLibrary(JNIEnv* env, int32_t target_sdk_version, const char* pat
+     }
+   }
+ 
+-  return OpenNativeLibraryInNamespace(ns, path, needs_native_bridge, error_msg);
++  void* handle = OpenNativeLibraryInNamespace(ns, path, needs_native_bridge, error_msg);
++  if (handle == nullptr && path != nullptr) {
++    static constexpr const char kConscryptGms[] = "libconscrypt_gmscore_jni.so";
++    const size_t path_len = strlen(path);
++    const size_t suffix_len = sizeof(kConscryptGms) - 1;
++    if ((path_len == suffix_len && strcmp(path, kConscryptGms) == 0) ||
++        (path_len > suffix_len && path[path_len - suffix_len - 1] == '/' &&
++         strcmp(path + path_len - suffix_len, kConscryptGms) == 0)) {
++      if (*error_msg != nullptr) {
++        free(*error_msg);
++        *error_msg = nullptr;
++      }
++      handle = OpenNativeLibraryInNamespace(ns, kConscryptGms, needs_native_bridge, error_msg);
++    }
++  }
++  return handle;
+ #else
+   UNUSED(env, target_sdk_version, class_loader, caller_location);
+ 
 diff --git a/runtime/jit/jit_code_cache.cc b/runtime/jit/jit_code_cache.cc
 index 83830024d6..6c300cb238 100644
 --- a/runtime/jit/jit_code_cache.cc
