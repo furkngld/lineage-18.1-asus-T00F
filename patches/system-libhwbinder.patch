@@ -1,23 +1,49 @@
 diff --git a/IPCThreadState.cpp b/IPCThreadState.cpp
-index 2f4464d..ca4e6a4 100644
+index 2f4464d..acc79a0 100644
 --- a/IPCThreadState.cpp
 +++ b/IPCThreadState.cpp
-@@ -558,7 +558,13 @@ void IPCThreadState::joinThreadPool(bool isMain)
+@@ -552,15 +552,37 @@ void IPCThreadState::joinThreadPool(bool isMain)
+     mOut.writeInt32(isMain ? BC_ENTER_LOOPER : BC_REGISTER_LOOPER);
+ 
+     status_t result;
++    int consecutiveEfaults = 0;
+     mIsLooper = true;
+     do {
+         processPendingDerefs();
          // now get the next command to be processed, waiting if necessary
          result = getAndExecuteCommand();
  
 -        if (result < NO_ERROR && result != TIMED_OUT && result != -ECONNREFUSED && result != -EBADF) {
+-            LOG_ALWAYS_FATAL("getAndExecuteCommand(fd=%d) returned unexpected error %d, aborting",
+-                  mProcess->mDriverFD, result);
 +        if (result == -EFAULT) {
-+            ALOGW("getAndExecuteCommand(fd=%d) ignoring transient -EFAULT (-14), clearing %zu out bytes",
-+                  mProcess->mDriverFD, mOut.dataSize());
-+            mOut.setDataSize(0);
-+            mOut.setDataPosition(0);
-+            result = NO_ERROR;
-+        } else if (result < NO_ERROR && result != TIMED_OUT && result != -ECONNREFUSED && result != -EBADF) {
-             LOG_ALWAYS_FATAL("getAndExecuteCommand(fd=%d) returned unexpected error %d, aborting",
-                   mProcess->mDriverFD, result);
++            consecutiveEfaults++;
++            if (mOut.dataSize() > 0 && consecutiveEfaults <= 2) {
++                ALOGW("getAndExecuteCommand(fd=%d) ignoring transient -EFAULT (-14), clearing %zu out bytes",
++                      mProcess->mDriverFD, mOut.dataSize());
++                mOut.setDataSize(0);
++                mOut.setDataPosition(0);
++                result = NO_ERROR;
++            } else if (!isMain) {
++                ALOGW("getAndExecuteCommand(fd=%d) persistent -EFAULT (-14), exiting worker thread",
++                      mProcess->mDriverFD);
++                mIsLooper = false;
++                return;
++            } else {
++                ALOGE("getAndExecuteCommand(fd=%d) persistent -EFAULT (-14) on main thread, exiting for clean restart",
++                      mProcess->mDriverFD);
++                _exit(1);
++            }
++        } else {
++            consecutiveEfaults = 0;
++            if (result < NO_ERROR && result != TIMED_OUT && result != -ECONNREFUSED && result != -EBADF) {
++                LOG_ALWAYS_FATAL("getAndExecuteCommand(fd=%d) returned unexpected error %d, aborting",
++                      mProcess->mDriverFD, result);
++            }
          }
-@@ -960,6 +966,11 @@ status_t IPCThreadState::talkWithDriver(bool doReceive)
+ 
+         // Let this thread exit the thread pool if it is no longer
+@@ -960,6 +982,11 @@ status_t IPCThreadState::talkWithDriver(bool doReceive)
                          << "), read consumed: " << bwr.read_consumed << endl;
      }
  
