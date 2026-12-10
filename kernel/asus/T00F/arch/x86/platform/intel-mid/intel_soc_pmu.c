@@ -2299,33 +2299,19 @@ void pmu_power_off(void)
 	}
 
 	/*
-	 * Clovertrail+/Medfield S5 (0x309D2601) is a C6-triggered PMU command:
-	 * SCU cuts platform rails only once all IA cores enter Package C6 via
-	 * mwait(C6_HINT) with South Complex LSS in D0i3.
+	 * On ASUS T00F (Clovertrail+), S5_VALUE + mwait(C6_HINT) hangs on a blank
+	 * screen when S3/C6 is disabled or secondary cores/USB block Package C6.
+	 * Issue IPCMSG_COLD_OFF directly via SCU RPMSG (while IRQs are enabled so
+	 * the IPC completes) so the PMIC immediately cuts platform power rails.
 	 */
 	if (platform_is(INTEL_ATOM_CLV) || platform_is(INTEL_ATOM_MFLD)) {
-		u32 temp = 0;
-
-		/* Wait for any in-flight PMU command before arming S5 */
-		_pmu2_wait_not_busy();
-
-		/* Put all South Complex subsystems into D0i3 and mask wakeups */
-		writel(S0I3_SSS0, &mid_pmu_cxt->pmu_reg->pm_ssc[0]);
-		writel(S0I3_SSS1, &mid_pmu_cxt->pmu_reg->pm_ssc[1]);
-		writel(S0I3_SSS2, &mid_pmu_cxt->pmu_reg->pm_ssc[2]);
-		writel(S0I3_SSS3, &mid_pmu_cxt->pmu_reg->pm_ssc[3]);
-		writel(0, &mid_pmu_cxt->pmu_reg->pm_wkc[0]);
-		writel(0, &mid_pmu_cxt->pmu_reg->pm_wkc[1]);
-		pmu_clear_pending_interrupt();
-
-		/* Arm S5 (0x309D2601) and enter C6 via mwait(C6_HINT) so SCU cuts power */
-		writel(S5_VALUE, &mid_pmu_cxt->pmu_reg->pm_cmd);
+		rpmsg_send_generic_simple_command(IPCMSG_COLD_OFF, 1);
+		mdelay(200);
+		if (!_pmu2_wait_not_busy())
+			writel(S5_VALUE, &mid_pmu_cxt->pmu_reg->pm_cmd);
 		local_irq_disable();
-		for (;;) {
-			__monitor((void *)&temp, 0, 0);
-			smp_mb();
-			__mwait(C6_HINT, 1);
-		}
+		while (1)
+			asm volatile("hlt");
 	}
 
 	/* Non-CLV/MFLD path (TNG/ANN) */

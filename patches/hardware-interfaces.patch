@@ -146,10 +146,10 @@ index cbd589afc..11946ef0e 100644
 -    writepid /dev/cpuset/system-background/tasks
 +    writepid /dev/cpuset/top-app/tasks
 diff --git a/graphics/composer/2.1/utils/hwc2on1adapter/HWC2On1Adapter.cpp b/graphics/composer/2.1/utils/hwc2on1adapter/HWC2On1Adapter.cpp
-index 37021716c..8ad4db3ff 100644
+index 37021716c..9f5ff051c 100644
 --- a/graphics/composer/2.1/utils/hwc2on1adapter/HWC2On1Adapter.cpp
 +++ b/graphics/composer/2.1/utils/hwc2on1adapter/HWC2On1Adapter.cpp
-@@ -1227,12 +1227,40 @@ bool HWC2On1Adapter::Display::prepare() {
+@@ -1227,12 +1227,34 @@ bool HWC2On1Adapter::Display::prepare() {
  
      // +1 is for framebuffer target layer.
      mHwc1RequestedContents->numHwLayers = mLayers.size() + 1;
@@ -163,18 +163,12 @@ index 37021716c..8ad4db3ff 100644
          layer->applyState(hwc1Layer);
 +
 +        // Detect Intel Clovertrail+ HWC1.3 Plane A <-> Overlay A desync cases:
-+        // when a video/scaled or rotated opaque layer sits under an alpha-blended
-+        // UI layer (top/bottom player bars, volume dialog, notifications),
-+        // hardware overlay toggling causes visible bar flicker.
-+        int srcW = static_cast<int>(hwc1Layer.sourceCropf.right - hwc1Layer.sourceCropf.left);
-+        int srcH = static_cast<int>(hwc1Layer.sourceCropf.bottom - hwc1Layer.sourceCropf.top);
-+        int dstW = hwc1Layer.displayFrame.right - hwc1Layer.displayFrame.left;
-+        int dstH = hwc1Layer.displayFrame.bottom - hwc1Layer.displayFrame.top;
++        // ONLY when a rotated (fullscreen landscape ROT_90/ROT_270) opaque video
++        // layer sits under an alpha-blended UI bar, force CLIENT composition to
++        // eliminate top/bottom bar flicker while keeping portrait/feed/mini-player
++        // videos on hardware OVERLAY A (accurate YUV colors & zero GPU scroll lag).
 +        bool isRotated = (hwc1Layer.transform & (HWC_TRANSFORM_ROT_90 | HWC_TRANSFORM_ROT_270)) != 0;
-+        bool isScaled = (srcW > 0 && srcH > 0 && dstW > 0 && dstH > 0) &&
-+                ((isRotated && (srcW != dstH || srcH != dstW)) ||
-+                 (!isRotated && (srcW != dstW || srcH != dstH)));
-+        if (hwc1Layer.blending == HWC_BLENDING_NONE && (isRotated || isScaled)) {
++        if (hwc1Layer.blending == HWC_BLENDING_NONE && isRotated) {
 +            hasOpaqueVideoOrRotatedLayer = true;
 +        } else if (hwc1Layer.blending != HWC_BLENDING_NONE) {
 +            hasAlphaOverlayLayer = true;
