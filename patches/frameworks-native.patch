@@ -237,6 +237,30 @@ index d20bd7a89..b09563b64 100644
      mMapper = std::make_unique<const Gralloc4Mapper>();
      if (mMapper->isLoaded()) {
          mMapperVersion = Version::GRALLOC_4;
+diff --git a/services/surfaceflinger/CompositionEngine/src/OutputLayer.cpp b/services/surfaceflinger/CompositionEngine/src/OutputLayer.cpp
+index ebf651ee8..3540382a0 100644
+--- a/services/surfaceflinger/CompositionEngine/src/OutputLayer.cpp
++++ b/services/surfaceflinger/CompositionEngine/src/OutputLayer.cpp
+@@ -288,6 +288,19 @@ void OutputLayer::updateCompositionState(
+ 
+         state.displayFrame = calculateOutputDisplayFrame();
+         state.sourceCrop = calculateOutputSourceCrop();
++        // Crop 2px chroma edge on Intel VED NV12 (0x7fa00e00) hardware video buffers
++        // to eliminate the dynamic green/pink UV edge artifact on Clovertrail+.
++        if (layerFEState->buffer != nullptr &&
++            layerFEState->buffer->getPixelFormat() == 0x7fa00e00) {
++            if (state.sourceCrop.getHeight() > 16.0f) {
++                state.sourceCrop.top += 2.0f;
++                state.sourceCrop.bottom -= 2.0f;
++            }
++            if (state.sourceCrop.getWidth() > 16.0f) {
++                state.sourceCrop.left += 2.0f;
++                state.sourceCrop.right -= 2.0f;
++            }
++        }
+         state.bufferTransform = static_cast<Hwc2::Transform>(
+                 calculateOutputRelativeBufferTransform(internalDisplayRotationFlags));
+ 
 diff --git a/services/surfaceflinger/main_surfaceflinger.cpp b/services/surfaceflinger/main_surfaceflinger.cpp
 index 2b8424c98..aae8c7b97 100644
 --- a/services/surfaceflinger/main_surfaceflinger.cpp
