@@ -5,9 +5,16 @@ genfscon proc /sys/vm/dirty_ratio u:object_r:proc_dirty:s0
 genfscon proc /sys/vm/dirty_writeback_centisecs u:object_r:proc_dirty:s0
 genfscon proc /sys/vm/vfs_cache_pressure u:object_r:proc_dirty:s0
 genfscon proc /sys/vm/stat_interval u:object_r:proc_dirty:s0
+genfscon proc /sys/vm/swappiness u:object_r:proc_dirty:s0
+genfscon proc /sys/vm/dirty_background_bytes u:object_r:proc_dirty:s0
+genfscon proc /sys/vm/compact_memory u:object_r:proc_dirty:s0
+genfscon proc /sys/kernel/ctrl-alt-del u:object_r:proc_dirty:s0
 genfscon sysfs /devices/pci0000:00/0000:00:00.3/i2c-0/0-0020/input u:object_r:sysfs_touchscreen:s0
 genfscon sysfs /devices/pci0000:00/0000:00:02.0/early_suspend u:object_r:sysfs_power:s0
+genfscon sysfs /power/pm_freeze_timeout u:object_r:sysfs_power:s0
+genfscon sysfs /devices/virtual/graphics/fbcon/cursor_blink u:object_r:sysfs_power:s0
 genfscon sysfs /module/bcm43362/parameters u:object_r:sysfs_wifi_writable:s0
+genfscon sysfs /module/intel_mid_hsi/parameters/wakeup_packet_len u:object_r:radio_sysfs_file:s0
 genfscon sysfs /devices/virtual/misc/watchdog/counter u:object_r:sysfs_watchdog:s0
 genfscon sysfs /devices/pci0000:00/0000:00:02.3/sdis u:object_r:sysfs_sdis:s0
 genfscon sysfs /devices/pci0000:00/0000:00:01.0/mmc_host/mmc0/mmc0:0001/block/mmcblk0/queue u:object_r:sysfs_mmc_queue:s0

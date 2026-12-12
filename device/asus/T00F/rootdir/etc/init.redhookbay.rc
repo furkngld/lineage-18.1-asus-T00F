@@ -124,6 +124,7 @@ on boot
 
 on post-fs-data
     chown media_rw media_rw /data/media
+    restorecon /data/misc/akmd_set.txt
 
     mkdir /data/misc/firmware 0770 system system
 
@@ -148,6 +149,10 @@ on post-fs-data
     start sl_si_service
 
 on post-fs
+    # Disable the debug UART console shell so system_server does not post
+    # the "Serial console enabled" persistent notification on userdebug builds.
+    stop console
+
     mkdir /dev/socket/fm 0775 bluetooth system
     restorecon_recursive /dev/socket/fm
     mkdir /dev/socket/gps 0770 bluetooth gps
@@ -425,6 +430,9 @@ service iprenew_eth0 /system/bin/dhcpcd -n
     class main
     disabled
     oneshot
+
+on property:init.svc.console=running
+    stop console
 
 # Workaround for broken incall audio
 service bootsnd /system/bin/tinyplay /system/etc/silence.wav -D 0 -d 0 -p 880

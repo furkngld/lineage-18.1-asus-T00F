@@ -52,6 +52,7 @@ public:
     ~SensorManager();
 
     ssize_t getSensorList(Sensor const* const** list);
+    ssize_t getSensorList(Sensor const* const** list) const;
     Sensor const* getDefaultSensor(int type);
     sp<SensorEventQueue> createEventQueue();
 

@@ -30,3 +30,5 @@ allow rild radio_sysfs_file:file { write };
 
 #### comm="mmgr" name="ttyIFX1"
 allow rild radio_device:chr_file rw_file_perms;
+# mmgr traverses /cache to create/access /cache/telephony/1/
+allow rild cache_file:dir search;

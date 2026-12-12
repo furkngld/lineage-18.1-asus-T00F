@@ -46,6 +46,19 @@ allow init sysfs_devices_system_cpu:file rw_file_perms;
 allow init sysfs_watchdog:file rw_file_perms;
 allow init sysfs_sdis:file rw_file_perms;
 allow init sysfs_mmc_queue:file rw_file_perms;
+allow init radio_sysfs_file:file rw_file_perms;
+allow init {
+    sysfs
+    sysfs_wifi_writable
+    sysfs_touchscreen
+    sysfs_bluetooth_writable
+    radio_sysfs_file
+    sysfs_mmc_queue
+    sysfs_coretemp
+    sysfs_thermal_writable
+    proc
+    proc_touchscreen
+}:file setattr;
 allow init fm_hci_socket:dir { create_dir_perms relabelfrom relabelto };
 allow init gps_hci_socket:dir { create_dir_perms relabelfrom relabelto };
 allow init gps_data_file:dir { create_dir_perms relabelfrom relabelto };

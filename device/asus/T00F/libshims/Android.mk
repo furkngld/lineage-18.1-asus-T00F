@@ -63,6 +63,7 @@ include $(CLEAR_VARS)
 LOCAL_SRC_FILES := \
     gui/SensorManager.cpp \
     crypto_malloc.c \
+    gps_compat.c \
     icu53.c \
     ssl_lib.c
 

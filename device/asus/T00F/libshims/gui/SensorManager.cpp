@@ -109,15 +109,20 @@ status_t SensorManager::assertStateLocked() {
 
 
 
-ssize_t SensorManager::getSensorList(Sensor const* const** list)
+ssize_t SensorManager::getSensorList(Sensor const* const** list) const
 {
     Mutex::Autolock _l(mLock);
-    status_t err = assertStateLocked();
+    status_t err = const_cast<SensorManager*>(this)->assertStateLocked();
     if (err < 0) {
         return ssize_t(err);
     }
     *list = mSensorList;
     return mSensors.size();
+}
+
+ssize_t SensorManager::getSensorList(Sensor const* const** list)
+{
+    return static_cast<const SensorManager*>(this)->getSensorList(list);
 }
 
 Sensor const* SensorManager::getDefaultSensor(int type)
