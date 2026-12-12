@@ -416,7 +416,7 @@ PRODUCT_DEFAULT_PROPERTY_OVERRIDES += \
 PRODUCT_DEFAULT_PROPERTY_OVERRIDES += \
     ro.sys.perf.device.powersave=800000 \
     ro.sys.perf.device.full=1600000 \
-    ro.sys.perf.device.touchboost=1333000
+    ro.sys.perf.device.touchboost=1600000
 
 # RenderScript HAL
 PRODUCT_PACKAGES += \

@@ -146,10 +146,10 @@ index cbd589afc..11946ef0e 100644
 -    writepid /dev/cpuset/system-background/tasks
 +    writepid /dev/cpuset/top-app/tasks
 diff --git a/graphics/composer/2.1/utils/hwc2on1adapter/HWC2On1Adapter.cpp b/graphics/composer/2.1/utils/hwc2on1adapter/HWC2On1Adapter.cpp
-index 37021716c..9f5ff051c 100644
+index 37021716c..b27de7085 100644
 --- a/graphics/composer/2.1/utils/hwc2on1adapter/HWC2On1Adapter.cpp
 +++ b/graphics/composer/2.1/utils/hwc2on1adapter/HWC2On1Adapter.cpp
-@@ -1227,12 +1227,34 @@ bool HWC2On1Adapter::Display::prepare() {
+@@ -1227,12 +1227,40 @@ bool HWC2On1Adapter::Display::prepare() {
  
      // +1 is for framebuffer target layer.
      mHwc1RequestedContents->numHwLayers = mLayers.size() + 1;
@@ -178,8 +178,14 @@ index 37021716c..9f5ff051c 100644
 +    if (mLayers.size() >= 2 && hasOpaqueVideoOrRotatedLayer && hasAlphaOverlayLayer) {
 +        for (auto& layer : mLayers) {
 +            auto& hwc1Layer = mHwc1RequestedContents->hwLayers[layer->getHwc1Id()];
-+            hwc1Layer.compositionType = HWC_FRAMEBUFFER;
-+            hwc1Layer.flags |= HWC_SKIP_LAYER;
++            // Keep opaque rotated video SurfaceView on Intel hardware OVERLAY A
++            // (accurate NV12_VED YUV colors, no green edge line, zero GPU cost),
++            // and force ONLY alpha-blended UI bar layers to HWC_FRAMEBUFFER (Plane A)
++            // so top/bottom bars never flicker.
++            if (hwc1Layer.blending != HWC_BLENDING_NONE) {
++                hwc1Layer.compositionType = HWC_FRAMEBUFFER;
++                hwc1Layer.flags |= HWC_SKIP_LAYER;
++            }
 +        }
      }
  
