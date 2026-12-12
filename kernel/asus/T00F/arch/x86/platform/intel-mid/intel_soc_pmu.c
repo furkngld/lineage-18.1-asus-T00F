@@ -2298,36 +2298,20 @@ void pmu_power_off(void)
 		}
 	}
 
-	/*
-	 * On ASUS T00F (Clovertrail+), S5_VALUE + mwait(C6_HINT) hangs on a blank
-	 * screen when S3/C6 is disabled or secondary cores/USB block Package C6.
-	 * Issue IPCMSG_COLD_OFF directly via SCU RPMSG (while IRQs are enabled so
-	 * the IPC completes) so the PMIC immediately cuts platform power rails.
-	 */
-	if (platform_is(INTEL_ATOM_CLV) || platform_is(INTEL_ATOM_MFLD)) {
-		rpmsg_send_generic_simple_command(IPCMSG_COLD_OFF, 1);
-		mdelay(200);
-		if (!_pmu2_wait_not_busy())
-			writel(S5_VALUE, &mid_pmu_cxt->pmu_reg->pm_cmd);
-		local_irq_disable();
-		while (1)
-			asm volatile("hlt");
-	}
-
-	/* Non-CLV/MFLD path (TNG/ANN) */
+	/* wait till SCU is ready (Clovertrail+ uses S5_VALUE + SCU watchdog COLDOFF; IPCMSG_COLD_OFF 0x80 is TNG-only) */
 	if (!_pmu2_wait_not_busy())
 		writel(S5_VALUE, &mid_pmu_cxt->pmu_reg->pm_cmd);
 
 	else {
-		/* If PM_BUSY bit is not clear issue COLD_OFF */
+		/* If PM_BUSY bit is not clear issue COLD_RESET */
 		WARN(1, "%s: pmu busy bit not cleared.\n", __func__);
-		rpmsg_send_generic_simple_command(IPCMSG_COLD_OFF, 1);
+		rpmsg_send_generic_simple_command(IPCMSG_COLD_RESET, 1);
 	}
 
-	/* Stop CPU from executing further while PMU / SCU cuts power */
-	local_irq_disable();
+	/* Wait for SCU/PMU to cut power */
+	mdelay(500);
 	while (1)
-		asm volatile("hlt");
+		cpu_relax();
 }
 
 static void __exit mid_pci_cleanup(void)

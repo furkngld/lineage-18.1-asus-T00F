@@ -674,10 +674,8 @@ static int reboot_notifier(struct notifier_block *this,
 
 		case SYS_HALT:
 		case SYS_POWER_OFF:
-			watchdog_device.shutdown_flag = true;
 			ret = watchdog_set_reset_type(
 				watchdog_device.shutdown_wd_action);
-			intel_scu_stop();
 			break;
 		}
 		if (ret)
@@ -692,8 +690,8 @@ static int reboot_notifier(struct notifier_block *this,
 		/* Don't do instant reset on close */
 		reset_on_release = false;
 
-		/* Kick once again for reboot only */
-		if (disable_kernel_watchdog == false && code == SYS_RESTART) {
+		/* Kick once again (CLVP relies on SCU watchdog COLDOFF on SYS_POWER_OFF) */
+		if (disable_kernel_watchdog == false) {
 			ret = watchdog_keepalive();
 			if (ret)
 				pr_warn(PFX "%s: no keep alive\n", __func__);
