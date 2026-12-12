@@ -35,6 +35,7 @@
 #include <linux/watchdog.h>
 #include <linux/fs.h>
 #include <linux/notifier.h>
+#include <linux/pm.h>
 #include <linux/reboot.h>
 #include <linux/init.h>
 #include <linux/jiffies.h>
@@ -653,18 +654,55 @@ static int watchdog_set_reset_type(int reset_type)
 	return 0;
 }
 
+/* Power-off prepare: arm a short SCU COLD_OFF timeout and silence warning IRQ
+ * so the platform can never hang indefinitely or panic-reboot during power-off.
+ */
+static void intel_scu_power_off_prepare(void)
+{
+	if (!watchdog_instance || disable_kernel_watchdog)
+		return;
+
+#ifdef CONFIG_INTEL_SCU_SOFT_LOCKUP
+	del_timer(&softlock_timer);
+#endif
+	if (watchdog_device.timer6_tbl_ptr && watchdog_device.timer6_tbl_ptr->irq)
+		disable_irq_nosync((unsigned int)watchdog_device.timer6_tbl_ptr->irq);
+	if (watchdog_device.timer7_tbl_ptr && watchdog_device.timer7_tbl_ptr->irq)
+		disable_irq_nosync((unsigned int)watchdog_device.timer7_tbl_ptr->irq);
+
+	watchdog_device.shutdown_flag = true;
+	reset_on_release = false;
+
+	if (watchdog_set_reset_type(IPC_SET_SUB_COLDOFF))
+		pr_err(PFX "%s: could not set COLD_OFF action\n", __func__);
+
+	/* Minimum valid SCU thresholds (1s + 1s < 3s) for guaranteed 3s hardware cut
+	 * if PMU S5 does not complete immediately.
+	 */
+	if (watchdog_set_timeouts(1, 1, 3))
+		pr_err(PFX "%s: could not set short power-off timeouts\n", __func__);
+
+	watchdog_keepalive();
+}
+
 /* Reboot notifier */
 static int reboot_notifier(struct notifier_block *this,
 			   unsigned long code,
 			   void *another_unused)
 {
-	int ret;
+	int ret = 0;
 
 	if (code == SYS_RESTART || code == SYS_HALT || code == SYS_POWER_OFF) {
 		pr_warn(PFX "Reboot notifier\n");
 
-		if (watchdog_set_appropriate_timeouts())
-			pr_crit(PFX "reboot notifier cant set time\n");
+		if (code == SYS_HALT || code == SYS_POWER_OFF) {
+			/* Use 16s shutdown headroom instead of 80s normal timeout */
+			if (watchdog_set_timeouts(10, 5, 16))
+				pr_crit(PFX "reboot notifier cant set shutdown time\n");
+		} else {
+			if (watchdog_set_appropriate_timeouts())
+				pr_crit(PFX "reboot notifier cant set time\n");
+		}
 
 		switch (code) {
 		case SYS_RESTART:
@@ -1447,6 +1485,9 @@ static int intel_scu_watchdog_init(void)
 		goto error_sysfs_entry;
 	}
 
+	if (!pm_power_off_prepare)
+		pm_power_off_prepare = intel_scu_power_off_prepare;
+
 	return ret;
 
 error_sysfs_entry:
@@ -1473,6 +1514,9 @@ error_stop_timer:
 static void intel_scu_watchdog_exit(void)
 {
 	int ret = 0;
+
+	if (pm_power_off_prepare == intel_scu_power_off_prepare)
+		pm_power_off_prepare = NULL;
 
 	remove_watchdog_sysfs_files();
 #ifdef CONFIG_DEBUG_FS

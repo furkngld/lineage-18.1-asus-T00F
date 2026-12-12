@@ -1,8 +1,8 @@
 diff --git a/IPCThreadState.cpp b/IPCThreadState.cpp
-index 2f4464d..acc79a0 100644
+index 2f4464d..c059ffe 100644
 --- a/IPCThreadState.cpp
 +++ b/IPCThreadState.cpp
-@@ -552,15 +552,37 @@ void IPCThreadState::joinThreadPool(bool isMain)
+@@ -552,15 +552,40 @@ void IPCThreadState::joinThreadPool(bool isMain)
      mOut.writeInt32(isMain ? BC_ENTER_LOOPER : BC_REGISTER_LOOPER);
  
      status_t result;
@@ -18,11 +18,14 @@ index 2f4464d..acc79a0 100644
 -                  mProcess->mDriverFD, result);
 +        if (result == -EFAULT) {
 +            consecutiveEfaults++;
-+            if (mOut.dataSize() > 0 && consecutiveEfaults <= 2) {
-+                ALOGW("getAndExecuteCommand(fd=%d) ignoring transient -EFAULT (-14), clearing %zu out bytes",
-+                      mProcess->mDriverFD, mOut.dataSize());
++            if (consecutiveEfaults <= 5) {
++                ALOGW("getAndExecuteCommand(fd=%d) ignoring transient -EFAULT (-14) #%d, clearing %zu out bytes",
++                      mProcess->mDriverFD, consecutiveEfaults, mOut.dataSize());
 +                mOut.setDataSize(0);
 +                mOut.setDataPosition(0);
++                if (consecutiveEfaults > 1) {
++                    usleep(1000);
++                }
 +                result = NO_ERROR;
 +            } else if (!isMain) {
 +                ALOGW("getAndExecuteCommand(fd=%d) persistent -EFAULT (-14), exiting worker thread",
@@ -43,7 +46,7 @@ index 2f4464d..acc79a0 100644
          }
  
          // Let this thread exit the thread pool if it is no longer
-@@ -960,6 +982,11 @@ status_t IPCThreadState::talkWithDriver(bool doReceive)
+@@ -960,6 +985,11 @@ status_t IPCThreadState::talkWithDriver(bool doReceive)
                          << "), read consumed: " << bwr.read_consumed << endl;
      }
  

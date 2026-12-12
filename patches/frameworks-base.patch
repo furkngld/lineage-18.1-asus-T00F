@@ -1,3 +1,88 @@
+diff --git a/cmds/bootanimation/BootAnimation.cpp b/cmds/bootanimation/BootAnimation.cpp
+index 83f70166af6..108950ae916 100644
+--- a/cmds/bootanimation/BootAnimation.cpp
++++ b/cmds/bootanimation/BootAnimation.cpp
+@@ -244,8 +244,9 @@ status_t BootAnimation::initTexture(FileMap* map, int* width, int* height) {
+     switch (bitmap.colorType()) {
+         case kN32_SkColorType:
+             if (!mUseNpotTextures && (tw != w || th != h)) {
++                std::vector<uint8_t> zeros(static_cast<size_t>(tw) * th * 4, 0);
+                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA,
+-                        GL_UNSIGNED_BYTE, nullptr);
++                        GL_UNSIGNED_BYTE, zeros.data());
+                 glTexSubImage2D(GL_TEXTURE_2D, 0,
+                         0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, p);
+             } else {
+@@ -256,8 +257,9 @@ status_t BootAnimation::initTexture(FileMap* map, int* width, int* height) {
+ 
+         case kRGB_565_SkColorType:
+             if (!mUseNpotTextures && (tw != w || th != h)) {
++                std::vector<uint8_t> zeros(static_cast<size_t>(tw) * th * 2, 0);
+                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, tw, th, 0, GL_RGB,
+-                        GL_UNSIGNED_SHORT_5_6_5, nullptr);
++                        GL_UNSIGNED_SHORT_5_6_5, zeros.data());
+                 glTexSubImage2D(GL_TEXTURE_2D, 0,
+                         0, 0, w, h, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, p);
+             } else {
+@@ -777,8 +779,8 @@ status_t BootAnimation::initFont(Font* font, const char* fallback) {
+ 
+         glTexParameterx(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+         glTexParameterx(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+-        glTexParameterx(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+-        glTexParameterx(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
++        glTexParameterx(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTexParameterx(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+     } else if (fallback != nullptr) {
+         status = initTexture(&font->texture, mAssets, fallback);
+     } else {
+@@ -1066,7 +1068,8 @@ bool BootAnimation::movie() {
+     } else {
+         gl_extensions.setTo(exts);
+         if ((gl_extensions.find("GL_ARB_texture_non_power_of_two") != -1) ||
+-            (gl_extensions.find("GL_OES_texture_npot") != -1)) {
++            (gl_extensions.find("GL_OES_texture_npot") != -1) ||
++            (gl_extensions.find("GL_APPLE_texture_2D_limited_npot") != -1)) {
+             mUseNpotTextures = true;
+         }
+     }
+@@ -1081,8 +1084,8 @@ bool BootAnimation::movie() {
+     glBindTexture(GL_TEXTURE_2D, 0);
+     glEnable(GL_TEXTURE_2D);
+     glTexEnvx(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+-    glTexParameterx(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+-    glTexParameterx(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
++    glTexParameterx(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameterx(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+     glTexParameterx(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+     glTexParameterx(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+ 
+@@ -1162,6 +1165,8 @@ bool BootAnimation::playAnimation(const Animation& animation) {
+                     if (part.count != 1) {
+                         glGenTextures(1, &frame.tid);
+                         glBindTexture(GL_TEXTURE_2D, frame.tid);
++                        glTexParameterx(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++                        glTexParameterx(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                         glTexParameterx(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                         glTexParameterx(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                     }
+diff --git a/core/java/android/webkit/WebViewLibraryLoader.java b/core/java/android/webkit/WebViewLibraryLoader.java
+index be49fc434c7..988394be9a8 100644
+--- a/core/java/android/webkit/WebViewLibraryLoader.java
++++ b/core/java/android/webkit/WebViewLibraryLoader.java
+@@ -180,10 +180,9 @@ public class WebViewLibraryLoader {
+         System.loadLibrary("webviewchromium_loader");
+         boolean is64Bit = VMRuntime.getRuntime().is64Bit();
+         // On 64-bit address space is really cheap and we can reserve 1GB which is plenty.
+-        // On 32-bit it's fairly scarce and we should keep it to a realistic number that
+-        // permits some future growth but doesn't hog space: we use 130MB which is roughly
+-        // what was calculated on older OS versions in practice.
+-        long addressSpaceToReserve = is64Bit ? 1 * 1024 * 1024 * 1024 : 130 * 1024 * 1024;
++        // On 32-bit, reserve 180MB so modern Chromium WebView native libraries (>145MB)
++        // can create and share a single RELRO mapping across processes (PROT_NONE costs 0 RAM).
++        long addressSpaceToReserve = is64Bit ? 1 * 1024 * 1024 * 1024 : 180 * 1024 * 1024;
+         sAddressSpaceReserved = nativeReserveAddressSpace(addressSpaceToReserve);
+ 
+         if (sAddressSpaceReserved) {
 diff --git a/graphics/java/android/graphics/Bitmap.java b/graphics/java/android/graphics/Bitmap.java
 index f7877590869..f75e4e33ae5 100644
 --- a/graphics/java/android/graphics/Bitmap.java

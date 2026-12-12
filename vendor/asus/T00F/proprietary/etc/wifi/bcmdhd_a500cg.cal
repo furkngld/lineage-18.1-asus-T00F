@@ -18,10 +18,10 @@ wl0id=0x431b
 macaddr=00:90:4c:07:71:12
 aa2g=1
 ag0=2
-maxp2ga0=74
-ofdm2gpo=0x77333333
-mcs2gpo0=0x7777
-mcs2gpo1=0x9777
+maxp2ga0=80
+ofdm2gpo=0x44221111
+mcs2gpo0=0x4444
+mcs2gpo1=0x9755
 pa0maxpwr=80
 
 #P207 PA params

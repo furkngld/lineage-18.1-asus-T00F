@@ -93,8 +93,8 @@ bool setNvramPath(void);
 //30Mbit/s = 30*1024*1024 bit/s = 31457280 bit/s = 3932160 byte/s
 //20Mbit/s = 20*1024*1024 bit/s = 20971520 bit/s = 2621440 byte/s
 //1Mbit/s = 1*1024*1024 = 1048576 bit/s = 131072 byte/s
-#define TPUT_THRESHOLD (2621440)
-#define TPUT_CHK_INTERVAL_S (2)
+#define TPUT_THRESHOLD (131072)
+#define TPUT_CHK_INTERVAL_S (1)
 
 #ifdef TPUT_MONITOR_USE_PM_QOS
 //set pm_qos - cpu_dma_latency
@@ -102,6 +102,7 @@ static struct pm_qos_request tput_pm_qos_req;
 #endif
 
 static struct task_struct *tput_monitor_task = NULL;
+static dhd_pub_t *tput_dhd = NULL;
 static wait_queue_head_t tput_wait_queue;
 static atomic_t tput_diff_bytes = ATOMIC_INIT(0);
 
@@ -116,25 +117,44 @@ module_param(tput_check_interval_s, ulong, 0644);
 
 static bool tput_latest_performance_mode = false;
 
+static void dhd_suspend_lock(dhd_pub_t *dhdp);
+static void dhd_suspend_unlock(dhd_pub_t *dhdp);
+
 inline static void tput_set_performance_mode(bool en)
 {
+	dhd_pub_t *dhd;
+
 	//do nothing when tput_check_interval_s=0(disable tput monitor)
-	if(!tput_check_interval_s)
+	if (!tput_check_interval_s)
 		return;
 
-	//do nothing when disable performance mode again
-	if(!en && en == tput_latest_performance_mode)
+	//do nothing when performance mode state is unchanged
+	if (en == tput_latest_performance_mode)
 		return;
 
 	tput_latest_performance_mode = en;
-	DHD_ERROR(("%s: enable = %s\n",  __FUNCTION__, en? "TRUE" : "FALSE"));
+	if (tput_dbg)
+		DHD_ERROR(("%s: enable = %s\n", __FUNCTION__, en ? "TRUE" : "FALSE"));
 
 #ifdef TPUT_MONITOR_USE_PM_QOS
-	if(en)
+	if (en)
 		pm_qos_update_request(&tput_pm_qos_req, 0);
 	else
 		pm_qos_update_request(&tput_pm_qos_req, PM_QOS_DEFAULT_VALUE);
 #endif
+
+	/* Disable Wi-Fi PS (PM_OFF) during active transfers and restore PM_FAST when idle */
+	dhd = tput_dhd;
+	if (dhd) {
+		dhd_suspend_lock(dhd);
+		if (dhd->up && !dhd->in_suspend && dhd->busstate == DHD_BUS_DATA &&
+		    !(dhd->op_mode & DHD_FLAG_HOSTAP_MODE)) {
+			uint power_mode = en ? PM_OFF : PM_FAST;
+			dhd_wl_ioctl_cmd(dhd, WLC_SET_PM, (char *)&power_mode,
+					 sizeof(power_mode), TRUE, 0);
+		}
+		dhd_suspend_unlock(dhd);
+	}
 }
 
 static int tput_monitor_thread(void *num)
@@ -899,6 +919,18 @@ DHD_ERROR(("%s: %d\n", __FUNCTION__, value));
 #endif
 				/* Kernel suspended */
 				DHD_ERROR(("%s: force extra Suspend setting \n", __FUNCTION__));
+
+#ifdef TPUT_MONITOR
+				if (tput_latest_performance_mode) {
+					uint pm_fast = PM_FAST;
+					tput_latest_performance_mode = false;
+					dhd_wl_ioctl_cmd(dhd, WLC_SET_PM, (char *)&pm_fast,
+					                 sizeof(pm_fast), TRUE, 0);
+#ifdef TPUT_MONITOR_USE_PM_QOS
+					pm_qos_update_request(&tput_pm_qos_req, PM_QOS_DEFAULT_VALUE);
+#endif
+				}
+#endif
 
 #ifndef SUPPORT_PM2_ONLY
 				dhd_wl_ioctl_cmd(dhd, WLC_SET_PM, (char *)&power_mode,
@@ -3666,16 +3698,19 @@ dhd_attach(osl_t *osh, struct dhd_bus *bus, uint bus_hdrlen)
 
 //CY+ throughput monitor
 #ifdef TPUT_MONITOR
+	tput_dhd = &dhd->pub;
+	tput_latest_performance_mode = false;
 	init_waitqueue_head(&tput_wait_queue);
-	tput_monitor_task = kthread_create(tput_monitor_thread, NULL, "tput_monitor_kernel_thread");
-	if(IS_ERR(tput_monitor_task))
-		DHD_ERROR(("%s: failed to init tput_monitor_kernel_thread!!\n",  __FUNCTION__));
-	else
-		wake_up_process(tput_monitor_task);
-
 #ifdef TPUT_MONITOR_USE_PM_QOS
 	pm_qos_add_request(&tput_pm_qos_req, PM_QOS_CPU_DMA_LATENCY, PM_QOS_DEFAULT_VALUE);
 #endif
+	tput_monitor_task = kthread_create(tput_monitor_thread, NULL, "tput_monitor_kernel_thread");
+	if (IS_ERR(tput_monitor_task)) {
+		DHD_ERROR(("%s: failed to init tput_monitor_kernel_thread!!\n", __FUNCTION__));
+		tput_monitor_task = NULL;
+	} else {
+		wake_up_process(tput_monitor_task);
+	}
 #endif
 //CY-
 
@@ -4916,8 +4951,13 @@ void dhd_detach(dhd_pub_t *dhdp)
 
 //CY+ throughput monitor
 #ifdef TPUT_MONITOR
-	if(tput_monitor_task)
+	if (tput_monitor_task) {
+		wake_up(&tput_wait_queue);
 		kthread_stop(tput_monitor_task);
+		tput_monitor_task = NULL;
+	}
+	tput_dhd = NULL;
+	tput_latest_performance_mode = false;
 
 #ifdef TPUT_MONITOR_USE_PM_QOS
 	pm_qos_remove_request(&tput_pm_qos_req);

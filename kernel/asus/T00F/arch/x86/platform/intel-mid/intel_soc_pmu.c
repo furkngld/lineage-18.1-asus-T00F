@@ -2298,20 +2298,30 @@ void pmu_power_off(void)
 		}
 	}
 
-	/* wait till SCU is ready (Clovertrail+ uses S5_VALUE + SCU watchdog COLDOFF; IPCMSG_COLD_OFF 0x80 is TNG-only) */
+	/* Wait till PMU is ready, write S5_VALUE, then enter C6 via MWAIT so the
+	 * Clovertrail+ PMU actually triggers S5 (S5_VALUE 0x309D2601 requires C6).
+	 * Non-boot CPUs are already in C6 via disable_nonboot_cpus()->mwait_play_dead().
+	 * If PMU S5 does not cut power immediately, SCU watchdog (armed to 3s COLD_OFF
+	 * in pm_power_off_prepare) provides a guaranteed hardware power-off.
+	 */
+	local_irq_disable();
 	if (!_pmu2_wait_not_busy())
 		writel(S5_VALUE, &mid_pmu_cxt->pmu_reg->pm_cmd);
+	else
+		WARN(1, "%s: pmu busy bit not cleared, awaiting SCU COLD_OFF.\n", __func__);
 
-	else {
-		/* If PM_BUSY bit is not clear issue COLD_RESET */
-		WARN(1, "%s: pmu busy bit not cleared.\n", __func__);
-		rpmsg_send_generic_simple_command(IPCMSG_COLD_RESET, 1);
+	{
+		u32 temp = 0;
+		u32 hint = (mid_pmu_cxt && mid_pmu_cxt->s3_hint) ?
+			mid_pmu_cxt->s3_hint : C6_HINT;
+
+		for (;;) {
+			__monitor((void *)&temp, 0, 0);
+			smp_mb();
+			__mwait(hint, 1);
+			cpu_relax();
+		}
 	}
-
-	/* Wait for SCU/PMU to cut power */
-	mdelay(500);
-	while (1)
-		cpu_relax();
 }
 
 static void __exit mid_pci_cleanup(void)

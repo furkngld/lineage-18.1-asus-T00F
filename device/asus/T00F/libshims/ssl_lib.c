@@ -30,3 +30,8 @@ long SSL_CTX_ctrl(SSL_CTX *ctx, int cmd, long larg, void *parg) {
       return 0;
   }
 }
+
+/* Removed in BoringSSL; redirect legacy Broadcom gpsd client requests to TLS. */
+const SSL_METHOD *SSLv3_client_method(void) {
+  return TLS_client_method();
+}

@@ -1477,10 +1477,10 @@ dhd_pktfilter_offload_enable(dhd_pub_t * dhd, char *arg, int enable, int master_
 	        DHD_ERROR(("%s: failed to add pktfilter (enable=%d)%s, retcode = %d\n",
                 __FUNCTION__, enable, arg, rc));
         else
-                DHD_ERROR(("%s: successfully added pktfilter (enable=%d)%s\n",
+                DHD_TRACE(("%s: successfully added pktfilter (enable=%d)%s\n",
                 __FUNCTION__, enable, arg));
 
-        DHD_ERROR(("%s: set pkt_filter_mode=%d\n", __FUNCTION__, master_mode));
+        DHD_TRACE(("%s: set pkt_filter_mode=%d\n", __FUNCTION__, master_mode));
 
         /* Contorl the master mode */
 	bcm_mkiovar("pkt_filter_mode", (char *)&master_mode, 4, buf, sizeof(buf));
