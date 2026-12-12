@@ -1,0 +1,32 @@
+diff --git a/src/gpu/gl/GrGLCaps.cpp b/src/gpu/gl/GrGLCaps.cpp
+index 6a1bf56474..7b4add1930 100644
+--- a/src/gpu/gl/GrGLCaps.cpp
++++ b/src/gpu/gl/GrGLCaps.cpp
+@@ -1495,7 +1495,14 @@ void GrGLCaps::initFormatTable(const GrGLContextInfo& ctxInfo, const GrGLInterfa
+         if (GR_IS_GR_GL(standard)) {
+             r8Support = version >= GR_GL_VER(3, 0) || ctxInfo.hasExtension("GL_ARB_texture_rg");
+         } else if (GR_IS_GR_GL_ES(standard)) {
+-            r8Support = version >= GR_GL_VER(3, 0) || ctxInfo.hasExtension("GL_EXT_texture_rg");
++            // PowerVR SGX 54x (e.g. SGX544MP2 DDK 1.12) advertises GL_EXT_texture_rg,
++            // but lacks a fast strided/blitter subimage path for GL_RED_EXT: every
++            // glTexSubImage2D after a draw falls back to a CPU bit-by-bit Morton
++            // untwiddle/retwiddle loop (~422 ms per upload on a 1024x1024 glyph/mask
++            // atlas vs ~1.1 ms for GL_ALPHA / GL_LUMINANCE). Disable R8 on SGX54x so
++            // Skia uses GL_ALPHA / GL_LUMINANCE instead.
++            r8Support = ctxInfo.renderer() != kPowerVR54x_GrGLRenderer &&
++                        (version >= GR_GL_VER(3, 0) || ctxInfo.hasExtension("GL_EXT_texture_rg"));
+         } else if (GR_IS_GR_WEBGL(standard)) {
+             r8Support = ctxInfo.version() >= GR_GL_VER(2, 0);
+         }
+@@ -2376,7 +2383,10 @@ void GrGLCaps::initFormatTable(const GrGLContextInfo& ctxInfo, const GrGLInterfa
+         if (GR_IS_GR_GL(standard)) {
+             rg8Support = version >= GR_GL_VER(3, 0) || ctxInfo.hasExtension("GL_ARB_texture_rg");
+         } else if (GR_IS_GR_GL_ES(standard)) {
+-            rg8Support = version >= GR_GL_VER(3, 0) || ctxInfo.hasExtension("GL_EXT_texture_rg");
++            // See R8 comment above: PowerVR SGX 54x GL_RG_EXT glTexSubImage2D hits
++            // the same ~430 ms CPU software untwiddle fallback.
++            rg8Support = ctxInfo.renderer() != kPowerVR54x_GrGLRenderer &&
++                         (version >= GR_GL_VER(3, 0) || ctxInfo.hasExtension("GL_EXT_texture_rg"));
+         } else if (GR_IS_GR_WEBGL(standard)) {
+             rg8Support = version >= GR_GL_VER(2, 0);
+         }

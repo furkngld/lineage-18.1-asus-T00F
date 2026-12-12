@@ -18,6 +18,7 @@ declare -A PATCH_MAP=(
     ["external/e2fsprogs"]="external-e2fsprogs.patch"
     ["external/libavc"]="external-libavc.patch"
     ["external/libhevc"]="external-libhevc.patch"
+    ["external/skia"]="external-skia.patch"
     ["external/tinyalsa"]="external-tinyalsa.patch"
     ["frameworks/av"]="frameworks-av.patch"
     ["frameworks/base"]="frameworks-base.patch"
