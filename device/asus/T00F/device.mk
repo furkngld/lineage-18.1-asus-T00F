@@ -174,10 +174,13 @@ PRODUCT_COPY_FILES += \
     device/asus/T00F/configs/gps_spirent_hslp.xml:system/etc/gps_spirent_hslp.xml
 
 PRODUCT_PROPERTY_OVERRIDES += \
-    ro.spid.gps.pmm=disabled \
-    ro.spid.gps.tty=ttyMFD3 \
+    ro.spid.gps.pmm=enabled \
     ro.spid.gps.FrqPlan=FRQ_PLAN_26MHZ_2PPM \
-    ro.spid.gps.RfType=GL_RF_4752_BRCM_EXT_LNA
+    ro.spid.gps.RfType=GL_RF_2076_BRCM_EXT_LNA
+
+# GLES2-enabled Chromium SystemWebView override for PowerVR SGX544MP2
+PRODUCT_PACKAGES += \
+    webview_t00f
 
 # Key layout files
 PRODUCT_COPY_FILES += \

@@ -44,19 +44,19 @@ on property:sys.boot_completed=1
     chmod 0220 /sys/devices/system/cpu/cpufreq/interactive/touchboostpulse
     chmod 0220 /sys/devices/system/cpu/cpufreq/interactive/boostpulse
 
-    # Responsive scroll/fling interactive tuning for Atom Z2560 (800/933/1333/1600 MHz):
-    # 10ms timer_rate (< 16.6ms VSYNC), instant ramp to 1600 MHz, and 1000ms touchboost
-    # so the CPU never drops to 800 MHz mid-fling while still idling down cleanly at rest.
+    # Balanced scroll/fling interactive tuning for Atom Z2560 (800/933/1333/1600 MHz):
+    # 10ms timer_rate (< 16.6ms VSYNC), instant ramp to 1600 MHz on touch/fling with
+    # 400ms touchboost so scrolls stay fluid while screen-on idle drops cleanly to 800 MHz.
     write /sys/devices/system/cpu/cpufreq/interactive/hispeed_freq 1600000
-    write /sys/devices/system/cpu/cpufreq/interactive/go_hispeed_load 55
-    write /sys/devices/system/cpu/cpufreq/interactive/target_loads "50 933000:60 1333000:68 1600000:75"
+    write /sys/devices/system/cpu/cpufreq/interactive/go_hispeed_load 65
+    write /sys/devices/system/cpu/cpufreq/interactive/target_loads "65 933000:72 1333000:80 1600000:88"
     write /sys/devices/system/cpu/cpufreq/interactive/above_hispeed_delay 0
     write /sys/devices/system/cpu/cpufreq/interactive/timer_rate 10000
     write /sys/devices/system/cpu/cpufreq/interactive/min_sample_time 60000
     write /sys/devices/system/cpu/cpufreq/interactive/timer_slack 40000
-    write /sys/devices/system/cpu/cpufreq/interactive/boostpulse_duration 1000000
+    write /sys/devices/system/cpu/cpufreq/interactive/boostpulse_duration 400000
     write /sys/devices/system/cpu/cpufreq/interactive/touchboost_freq 1600000
-    write /sys/devices/system/cpu/cpufreq/interactive/touchboostpulse_duration 1000000
+    write /sys/devices/system/cpu/cpufreq/interactive/touchboostpulse_duration 400000
     write /sys/devices/system/cpu/cpufreq/interactive/io_is_busy 1
 
     # Post-boot SMT-aware cpuset isolation (Atom Z2560: Core 0 = 0-1, Core 1 = 2-3)

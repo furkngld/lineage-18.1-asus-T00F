@@ -37,3 +37,15 @@ type sysfs_thermal_writable, fs_type, sysfs_type;
 
 type sensors_socket, file_type;
 type sensors_data_file, file_type, data_file_type, core_data_file_type;
+
+# FM Radio & GPS HCI sockets and GPS daemon data
+type fm_hci_socket, file_type;
+type gps_hci_socket, file_type;
+type gps_data_file, file_type, data_file_type, core_data_file_type;
+
+# Device-specific sysfs & proc labels for Enforcing mode
+type sysfs_wifi_writable, fs_type, sysfs_type;
+type sysfs_watchdog, fs_type, sysfs_type;
+type sysfs_sdis, fs_type, sysfs_type;
+type sysfs_mmc_queue, fs_type, sysfs_type;
+type proc_otp, fs_type, proc_type;

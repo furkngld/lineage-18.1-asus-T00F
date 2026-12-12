@@ -1,0 +1,24 @@
+# Broadcom BCM2076B1 GPS daemon (gpsd)
+type gpsd, domain;
+type gpsd_exec, exec_type, system_file_type, file_type;
+
+init_daemon_domain(gpsd)
+net_domain(gpsd)
+wakelock_use(gpsd)
+
+# Communicate with BCM2076B1 GPS-over-HCI multiplexer in Bluetooth HAL
+allow gpsd gps_hci_socket:dir search;
+allow gpsd gps_hci_socket:sock_file write;
+allow gpsd hal_bluetooth_default:unix_stream_socket connectto;
+
+# Persistent NV storage, LTO ephemeris, control FIFO (glgpsctrl), NMEA output
+allow gpsd gps_data_file:dir create_dir_perms;
+allow gpsd gps_data_file:file create_file_perms;
+allow gpsd gps_data_file:fifo_file create_file_perms;
+allow gpsd gps_data_file:sock_file create_file_perms;
+
+allow gpsd self:capability { net_admin net_raw };
+allow gpsd rootfs:lnk_file r_file_perms;
+allow gpsd sysfs:file r_file_perms;
+allow gpsd proc:file r_file_perms;
+get_prop(gpsd, gps_prop)

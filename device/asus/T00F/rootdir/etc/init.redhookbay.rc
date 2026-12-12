@@ -149,6 +149,9 @@ on post-fs-data
 
 on post-fs
     mkdir /dev/socket/fm 0775 bluetooth system
+    restorecon_recursive /dev/socket/fm
+    mkdir /dev/socket/gps 0770 bluetooth gps
+    restorecon_recursive /dev/socket/gps
 
     # Assume SMP uses shared cpufreq policy for all CPUs
     chown system system /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq

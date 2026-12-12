@@ -1,3 +1,21 @@
+diff --git a/libc/bionic/pthread_internal.cpp b/libc/bionic/pthread_internal.cpp
+index e0911581b..a46681110 100644
+--- a/libc/bionic/pthread_internal.cpp
++++ b/libc/bionic/pthread_internal.cpp
+@@ -110,7 +110,12 @@ pthread_internal_t* __pthread_internal_find(pthread_t thread_id, const char* cal
+       // TODO: try getting rid of this when Treble lets us keep vendor blobs on an old API level.
+       async_safe_format_log(ANDROID_LOG_WARN, "libc", "invalid pthread_t (0) passed to %s", caller);
+     } else {
+-      async_safe_fatal("invalid pthread_t %p passed to %s", thread, caller);
++      // Native bridge (Houdini) ARM threads can invoke host pthread_* APIs
++      // with foreign pthread_t handles not registered in g_thread_list.
++      // Log and return nullptr so callers cleanly report ESRCH instead of
++      // aborting API >= 26 apps with SIGABRT.
++      async_safe_format_log(ANDROID_LOG_WARN, "libc", "invalid pthread_t %p passed to %s", thread,
++                            caller);
+     }
+   }
+   return nullptr;
 diff --git a/libc/bionic/pthread_internal.h b/libc/bionic/pthread_internal.h
 index 1f055f59e..67019cf2a 100644
 --- a/libc/bionic/pthread_internal.h
@@ -183,10 +201,36 @@ index 1c4fe551a..a489f94cc 100644
          },
      },
 diff --git a/linker/linker.cpp b/linker/linker.cpp
-index c87118b9f..31b42e4ab 100644
+index c87118b9f..876421013 100644
 --- a/linker/linker.cpp
 +++ b/linker/linker.cpp
-@@ -3329,7 +3329,7 @@ bool soinfo::link_image(const SymbolLookupList& lookup_list, soinfo* local_group
+@@ -669,21 +669,10 @@ void parse_LD_SHIM_LIBS(const char* path) {
+     for (const auto& pair : android::base::Split(path, ":")) {
+       std::vector<std::string> pieces = android::base::Split(pair, "|");
+       if (pieces.size() != 2) continue;
+-      // If the path can be resolved, resolve it
+-      char buf[PATH_MAX];
+-      std::string resolved_path = pieces[0];
+-      if (access(pieces[0].c_str(), R_OK) != 0) {
+-        if (errno == ENOENT) {
+-          // no need to test for non-existing path. skip.
+-          continue;
+-        }
+-        // If not accessible, don't call realpath as it will just cause
+-        // SELinux denial spam. Use the path unresolved.
+-      } else if (realpath(pieces[0].c_str(), buf) != nullptr) {
+-        resolved_path = buf;
+-      }
+-      auto desc = std::pair<std::string, std::string>(resolved_path, pieces[1]);
+-      g_ld_all_shim_libs.push_back(desc);
++      // Avoid calling access()/realpath() on unrelated executable paths (such as
++      // restricted *_exec binaries) during startup of every process, which causes
++      // SELinux AVC denials in enforcing mode and unnecessary startup syscalls.
++      g_ld_all_shim_libs.emplace_back(pieces[0], pieces[1]);
+     }
+   }
+   reset_g_active_shim_libs();
+@@ -3329,7 +3318,7 @@ bool soinfo::link_image(const SymbolLookupList& lookup_list, soinfo* local_group
    if (has_text_relocations) {
      // Fail if app is targeting M or above.
      int app_target_api_level = get_application_target_sdk_version();
@@ -195,3 +239,85 @@ index c87118b9f..31b42e4ab 100644
        DL_ERR_AND_LOG("\"%s\" has text relocations (https://android.googlesource.com/platform/"
                       "bionic/+/master/android-changes-for-ndk-developers.md#Text-Relocations-"
                       "Enforced-for-API-level-23)", get_realpath());
+diff --git a/linker/linker_phdr.cpp b/linker/linker_phdr.cpp
+index 9b7a461cd..b7bd66ac7 100644
+--- a/linker/linker_phdr.cpp
++++ b/linker/linker_phdr.cpp
+@@ -591,6 +591,17 @@ bool ElfReader::ReserveAddressSpace(address_space_params* address_space) {
+ }
+ 
+ bool ElfReader::LoadSegments() {
++  bool has_textrel = false;
++  if (dynamic_ != nullptr) {
++    for (const ElfW(Dyn)* d = dynamic_; d->d_tag != DT_NULL; ++d) {
++      if (d->d_tag == DT_TEXTREL ||
++          (d->d_tag == DT_FLAGS && (d->d_un.d_val & DF_TEXTREL))) {
++        has_textrel = true;
++        break;
++      }
++    }
++  }
++
+   for (size_t i = 0; i < phdr_num_; ++i) {
+     const ElfW(Phdr)* phdr = &phdr_table_[i];
+ 
+@@ -643,15 +654,50 @@ bool ElfReader::LoadSegments() {
+         add_dlwarning(name_.c_str(), "W+E load segments");
+       }
+ 
+-      void* seg_addr = mmap64(reinterpret_cast<void*>(seg_page_start),
+-                            file_length,
+-                            prot,
+-                            MAP_FIXED|MAP_PRIVATE,
+-                            fd_,
+-                            file_offset_ + file_page_start);
+-      if (seg_addr == MAP_FAILED) {
+-        DL_ERR("couldn't map \"%s\" segment %zd: %s", name_.c_str(), i, strerror(errno));
+-        return false;
++      if (has_textrel && (prot & PROT_EXEC) != 0) {
++        // Map legacy DT_TEXTREL executable segments anonymously so text
++        // relocation writes do not dirty file-backed pages and trigger
++        // SELinux FILE__EXECMOD (disallowed by AOSP neverallow).
++        size_t map_len = PAGE_END(file_length);
++        void* seg_addr = mmap(reinterpret_cast<void*>(seg_page_start),
++                              map_len,
++                              PROT_READ | PROT_WRITE,
++                              MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS,
++                              -1,
++                              0);
++        if (seg_addr == MAP_FAILED) {
++          DL_ERR("couldn't anon-map \"%s\" textrel segment %zd: %s", name_.c_str(), i,
++                 strerror(errno));
++          return false;
++        }
++        size_t copied = 0;
++        while (copied < file_length) {
++          ssize_t n = TEMP_FAILURE_RETRY(pread64(
++              fd_, static_cast<uint8_t*>(seg_addr) + copied, file_length - copied,
++              file_offset_ + file_page_start + copied));
++          if (n <= 0) {
++            DL_ERR("couldn't read \"%s\" textrel segment %zd: %s", name_.c_str(), i,
++                   n < 0 ? strerror(errno) : "unexpected EOF");
++            return false;
++          }
++          copied += static_cast<size_t>(n);
++        }
++        if (mprotect(seg_addr, map_len, prot) < 0) {
++          DL_ERR("couldn't protect \"%s\" textrel segment %zd: %s", name_.c_str(), i,
++                 strerror(errno));
++          return false;
++        }
++      } else {
++        void* seg_addr = mmap64(reinterpret_cast<void*>(seg_page_start),
++                              file_length,
++                              prot,
++                              MAP_FIXED|MAP_PRIVATE,
++                              fd_,
++                              file_offset_ + file_page_start);
++        if (seg_addr == MAP_FAILED) {
++          DL_ERR("couldn't map \"%s\" segment %zd: %s", name_.c_str(), i, strerror(errno));
++          return false;
++        }
+       }
+     }
+ 

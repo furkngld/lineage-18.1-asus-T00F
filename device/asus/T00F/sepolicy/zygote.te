@@ -1,1 +1,2 @@
 # This sucks but needed for camera
+get_prop(zygote, exported_camera_prop)

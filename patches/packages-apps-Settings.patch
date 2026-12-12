@@ -41,3 +41,29 @@ index a8018a1ce0..d82939959c 100644
                  && ((!mPortStatus
                  .isRoleCombinationSupported(POWER_ROLE_SINK, DATA_ROLE_DEVICE)
                  && !mPortStatus
+diff --git a/src/com/android/settings/sound/MediaControlsParentPreferenceController.java b/src/com/android/settings/sound/MediaControlsParentPreferenceController.java
+index acdfb56f74..7f8954ae5d 100644
+--- a/src/com/android/settings/sound/MediaControlsParentPreferenceController.java
++++ b/src/com/android/settings/sound/MediaControlsParentPreferenceController.java
+@@ -41,7 +41,7 @@ public class MediaControlsParentPreferenceController extends BasePreferenceContr
+     @Override
+     public CharSequence getSummary() {
+         int summary;
+-        if (Settings.Secure.getInt(mContext.getContentResolver(), MEDIA_CONTROLS_RESUME, 1) == 0) {
++        if (Settings.Secure.getInt(mContext.getContentResolver(), MEDIA_CONTROLS_RESUME, 0) == 0) {
+             summary = R.string.media_controls_hide_player;
+         } else {
+             summary = R.string.media_controls_show_player;
+diff --git a/src/com/android/settings/sound/MediaControlsPreferenceController.java b/src/com/android/settings/sound/MediaControlsPreferenceController.java
+index 219eb24789..5d1188530b 100644
+--- a/src/com/android/settings/sound/MediaControlsPreferenceController.java
++++ b/src/com/android/settings/sound/MediaControlsPreferenceController.java
+@@ -34,7 +34,7 @@ public class MediaControlsPreferenceController extends TogglePreferenceControlle
+ 
+     @Override
+     public boolean isChecked() {
+-        int val = Settings.Secure.getInt(mContext.getContentResolver(), MEDIA_CONTROLS_RESUME, 1);
++        int val = Settings.Secure.getInt(mContext.getContentResolver(), MEDIA_CONTROLS_RESUME, 0);
+         return val == 1;
+     }
+ 

@@ -42,4 +42,11 @@ allow init socket_device:sock_file rw_file_perms;
 allow init debugfs:file write;
 allow init factory_file:dir mounton;
 allow init device:lnk_file setattr;
+allow init sysfs_devices_system_cpu:file rw_file_perms;
+allow init sysfs_watchdog:file rw_file_perms;
+allow init sysfs_sdis:file rw_file_perms;
+allow init sysfs_mmc_queue:file rw_file_perms;
+allow init fm_hci_socket:dir { create_dir_perms relabelfrom relabelto };
+allow init gps_hci_socket:dir { create_dir_perms relabelfrom relabelto };
+allow init gps_data_file:dir { create_dir_perms relabelfrom relabelto };
 

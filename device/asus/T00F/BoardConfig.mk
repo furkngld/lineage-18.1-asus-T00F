@@ -79,7 +79,7 @@ TARGET_KERNEL_SOURCE := kernel/asus/T00F
 TARGET_KERNEL_ARCH := x86
 BOARD_KERNEL_IMAGE_NAME := bzImage
 TARGET_KERNEL_CONFIG := lineage_T00F_defconfig
-BOARD_KERNEL_CMDLINE := init=/init pci=noearly loglevel=4 androidboot.selinux=permissive androidboot.bootmedia=sdcard androidboot.hardware=redhookbay intel_soc_pmu.enable_s3=0 watchdog.watchdog_thresh=60 androidboot.spid=xxxx:xxxx:xxxx:xxxx:xxxx:xxxx androidboot.serialno=01234567890123456789 ip=50.0.0.2:50.0.0.1::255.255.255.0::usb0:on vmalloc=172M panic=5
+BOARD_KERNEL_CMDLINE := init=/init pci=noearly loglevel=4 androidboot.bootmedia=sdcard androidboot.hardware=redhookbay watchdog.watchdog_thresh=60 androidboot.spid=xxxx:xxxx:xxxx:xxxx:xxxx:xxxx androidboot.serialno=01234567890123456789 ip=50.0.0.2:50.0.0.1::255.255.255.0::usb0:on vmalloc=172M panic=5
 
 # Adb
 BOARD_FUNCTIONFS_HAS_SS_COUNT := true

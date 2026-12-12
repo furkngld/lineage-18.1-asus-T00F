@@ -1,4 +1,4 @@
-service watchdogd /system/bin/watchdogd 60 20
+service watchdogd /system/bin/watchdogd 40 40
     class core
     oneshot
     seclabel u:r:watchdogd:s0
