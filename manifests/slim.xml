@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <!-- Slim manifest for x86 ASUS Zenfone 5 (T00F/T00J) on GitHub Actions runners. -->
+  <!-- Excludes unused non-x86 WebViews, emulators, ARM64 prebuilt kernel, and Windows MinGW toolchain. -->
+  <!-- Keeps cts and arm/aarch64 gcc prebuilts (referenced directly by Android 11 Soong Android.bp files). -->
+  <remove-project name="LineageOS/android_external_chromium-webview_prebuilt_arm" />
+  <remove-project name="LineageOS/android_external_chromium-webview_prebuilt_arm64" />
+  <remove-project name="LineageOS/android_external_chromium-webview_prebuilt_x86_64" />
+  <remove-project name="kernel/prebuilts/4.19/arm64" />
+  <remove-project name="platform/prebuilts/android-emulator" />
+  <remove-project name="platform/prebuilts/gcc/linux-x86/host/x86_64-w64-mingw32-4.8" />
+  <remove-project name="platform/prebuilts/qemu-kernel" />
+</manifest>
