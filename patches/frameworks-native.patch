@@ -237,6 +237,27 @@ index d20bd7a89..b09563b64 100644
      mMapper = std::make_unique<const Gralloc4Mapper>();
      if (mMapper->isLoaded()) {
          mMapperVersion = Version::GRALLOC_4;
+diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
+index 878761b07..ddaef2bf4 100644
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -1801,6 +1801,16 @@ void SurfaceFlinger::updateVrFlinger() {
+ }
+ 
+ sp<Fence> SurfaceFlinger::previousFrameFence() {
++    // On HWC1 devices (PRESENT_FENCE_IS_NOT_RELIABLE), getPresentFence() returns
++    // HWC1's retireFenceFd which on Intel SGX/DRM (drmlfb_displayclass sLastItem)
++    // only signals when the NEXT frame flips (or after FLIP_TIMEOUT = 250ms).
++    // Waiting on mPreviousPresentFences[0] with GL backpressure deadlocks SF for
++    // 250ms on every CLIENT-composed frame (dropping BootAnimation & GLES frames
++    // to ~4-8 FPS). Checking fence N-2 (mPreviousPresentFences[1]) still enforces
++    // backpressure when GPU falls >2 frames behind without deadlocking sLastItem.
++    if (getHwComposer().hasCapability(hal::Capability::PRESENT_FENCE_IS_NOT_RELIABLE)) {
++        return mPreviousPresentFences[1];
++    }
+     // We are storing the last 2 present fences. If sf's phase offset is to be
+     // woken up before the actual vsync but targeting the next vsync, we need to check
+     // fence N-2
 diff --git a/services/surfaceflinger/main_surfaceflinger.cpp b/services/surfaceflinger/main_surfaceflinger.cpp
 index 2b8424c98..aae8c7b97 100644
 --- a/services/surfaceflinger/main_surfaceflinger.cpp
