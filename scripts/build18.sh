@@ -26,6 +26,7 @@ fi
 unset JAVA_HOME
 
 # shellcheck source=/dev/null
+# Keep nounset disabled across Android envsetup/lunch/mka (envsetup.sh references unset $TOP)
 set +u
 source build/envsetup.sh
 export LANG=C
@@ -38,7 +39,6 @@ export WITH_ADB_INSECURE="${WITH_ADB_INSECURE:-true}"
 export GOGC="${GOGC:-50}"
 
 lunch "lineage_T00F-${BUILD_TYPE}"
-set -u
 
 if [ ! -x prebuilts/gcc/linux-x86/x86/x86_64-linux-android-4.9/bin/x86_64-linux-android-gcc ]; then
     echo "WARNING: prebuilt x86 kernel cross toolchain missing (kernel build may fail)." >&2

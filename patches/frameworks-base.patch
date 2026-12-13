@@ -317,18 +317,6 @@ index ebbefbe4524..294c2b18ac9 100644
              WindowManagerGlobal.getInstance().trimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN);
          }
      }
-@@ -2906,8 +2917,10 @@ public class StatusBar extends SystemUI implements DemoMode,
- 
-         final boolean afterKeyguardGone = mActivityIntentHelper.wouldLaunchResolverActivity(
-                 intent, mLockscreenUserManager.getCurrentUserId());
-+        final AssistManager assistManager = mAssistManagerLazy.get();
-+
-         Runnable runnable = () -> {
--            mAssistManagerLazy.get().hideAssist();
-+            assistManager.hideAssist();
-             intent.setFlags(
-                     Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-             intent.addFlags(flags);
 diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/policy/Clock.java b/packages/SystemUI/src/com/android/systemui/statusbar/policy/Clock.java
 index 3b685b0419e..918fd1a50fa 100644
 --- a/packages/SystemUI/src/com/android/systemui/statusbar/policy/Clock.java

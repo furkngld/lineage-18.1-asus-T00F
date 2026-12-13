@@ -72,17 +72,41 @@ jobs:
           sudo rm -rf \
             /usr/share/dotnet \
             /opt/ghc \
+            /opt/az \
+            /opt/microsoft \
             /opt/hostedtoolcache/CodeQL \
             /opt/hostedtoolcache/go \
             /opt/hostedtoolcache/node \
             /opt/hostedtoolcache/PyPy \
+            /opt/hostedtoolcache/Ruby \
+            /opt/hostedtoolcache/Java_* \
+            /opt/hostedtoolcache/boost \
+            /opt/hostedtoolcache/Python \
             /usr/local/lib/android \
+            /usr/local/lib/node_modules \
             /usr/local/share/boost \
             /usr/local/share/chromium \
+            /usr/local/share/powershell \
+            /usr/local/share/phantomjs \
+            /usr/local/share/vcpkg \
             /usr/local/graalvm \
+            /usr/local/aws-cli \
+            /usr/local/aws-sam-cli \
+            /usr/local/google-cloud-sdk \
+            /usr/lib/google-cloud-sdk \
+            /usr/lib/jvm/temurin-* \
+            /usr/lib/jvm/zulu-* \
+            /usr/share/miniconda \
             /usr/share/swift \
+            /usr/share/rust \
+            /usr/share/sbt \
+            /usr/share/gradle* \
+            /usr/share/apache-maven* \
+            /usr/share/kotlinc \
             /usr/local/.ghcup \
-            /usr/local/julia* || true
+            /usr/local/julia* \
+            /home/runner/.rustup \
+            /home/runner/.cargo || true
           sudo docker system prune -af --volumes || true
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -93,6 +117,14 @@ jobs:
             python-is-python3 rsync schedtool squashfs-tools xsltproc zip \
             zlib1g-dev
           sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+          # Best-effort 4GB zram swap (uses 0 bytes of disk, protects against OOM spikes)
+          if sudo modprobe zram 2>/dev/null && [ -b /dev/zram0 ]; then
+            echo 4G | sudo tee /sys/block/zram0/disksize >/dev/null || true
+            sudo mkswap /dev/zram0 >/dev/null 2>&1 && sudo swapon -p 100 /dev/zram0 || true
+          fi
+          nproc
+          free -h
           df -h
 
       - name: Configure workspace & repo tool
@@ -163,16 +195,9 @@ jobs:
 
           bash "$REPO_DIR/scripts/apply-patches.sh" "$LINEAGE_DIR"
 
-          # On ephemeral GitHub-hosted runners, reclaim ~30+ GB before compiling
+          # On ephemeral GitHub-hosted runners, reclaim ~16+ GB before compiling
           if [ "${RUNNER_ENVIRONMENT:-}" != "self-hosted" ]; then
             rm -rf "$LINEAGE_DIR/.repo"
-            # Move prebuilts to /mnt if /mnt is a separate volume with free space
-            if mountpoint -q /mnt 2>/dev/null; then
-              MNT_AVAIL_KB=$(df -k /mnt | awk 'NR==2 {print $4}')
-              if [ "${MNT_AVAIL_KB:-0}" -gt 10000000 ]; then
-                sudo mkdir -p /mnt/out_los && sudo chown "$(id -u):$(id -g)" /mnt/out_los
-              fi
-            fi
             df -h
           fi
 
@@ -198,28 +223,30 @@ jobs:
           unset JAVA_HOME
           export BUILD_NUMBER="eng.${BUILD_USERNAME}.$(date -u +%Y%m%d.%H%M%S)"
 
+          # Keep nounset disabled across Android envsetup/lunch/mka (envsetup.sh references unset $TOP)
           set +u
           source build/envsetup.sh
           lunch "lineage_T00F-${BUILD_TYPE}"
-          set -u
 
           if [ "${{ inputs.clean_build }}" = "true" ]; then
             mka installclean
           fi
 
           mka bacon -j"$JOBS"
+          set -u
 
-          OUT_DIR="$LINEAGE_DIR/out/target/product/T00F"
-          ROM_ZIP="$(ls -1t "$OUT_DIR"/lineage-18.1-*-UNOFFICIAL-T00F.zip | head -n 1)"
+          df -h || true
+          PRODUCT_OUT_DIR="$LINEAGE_DIR/out/target/product/T00F"
+          ROM_ZIP="$(ls -1t "$PRODUCT_OUT_DIR"/lineage-18.1-*-UNOFFICIAL-T00F.zip | head -n 1)"
           if [ ! -f "$ROM_ZIP" ]; then
-            echo "ERROR: ROM ZIP not found in $OUT_DIR" >&2
+            echo "ERROR: ROM ZIP not found in $PRODUCT_OUT_DIR" >&2
             exit 1
           fi
 
           RELEASE_DIR="${GITHUB_WORKSPACE}/release_artifacts"
           mkdir -p "$RELEASE_DIR"
           cp -v "$ROM_ZIP" "$RELEASE_DIR/"
-          [ -f "$OUT_DIR/boot.img" ] && cp -v "$OUT_DIR/boot.img" "$RELEASE_DIR/"
+          [ -f "$PRODUCT_OUT_DIR/boot.img" ] && cp -v "$PRODUCT_OUT_DIR/boot.img" "$RELEASE_DIR/"
 
           ZIP_NAME="$(basename "$ROM_ZIP")"
           (cd "$RELEASE_DIR" && sha256sum "$ZIP_NAME" > "${ZIP_NAME}.sha256sum")

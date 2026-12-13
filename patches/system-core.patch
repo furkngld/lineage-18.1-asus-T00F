@@ -1,3 +1,18 @@
+diff --git a/libsuspend/autosuspend_wakeup_count.cpp b/libsuspend/autosuspend_wakeup_count.cpp
+index 27c862957..bf2e037b4 100644
+--- a/libsuspend/autosuspend_wakeup_count.cpp
++++ b/libsuspend/autosuspend_wakeup_count.cpp
+@@ -200,6 +200,10 @@ static int autosuspend_wakeup_count_disable(void) {
+         PLOG(ERROR) << "error changing semaphore";
+     }
+ 
++    if (init_state_fd() >= 0) {
++        WriteStringToFd("on", state_fd);
++    }
++
+     LOG(VERBOSE) << "autosuspend_wakeup_count_disable done";
+ 
+     return ret;
 diff --git a/rootdir/etc/public.libraries.android.txt b/rootdir/etc/public.libraries.android.txt
 index 405f5a9fc..3b258b3fb 100644
 --- a/rootdir/etc/public.libraries.android.txt

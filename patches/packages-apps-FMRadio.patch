@@ -1,8 +1,8 @@
 diff --git a/jni/fmr/Android.mk b/jni/fmr/Android.mk
-index f4e7e68..1b31cb4 100644
+index 90cf5c3..1b31cb4 100644
 --- a/jni/fmr/Android.mk
 +++ b/jni/fmr/Android.mk
-@@ -33,6 +33,8 @@ LOCAL_SHARED_LIBRARIES := \
+@@ -33,10 +33,13 @@ LOCAL_SHARED_LIBRARIES := \
      libcutils \
      libdl \
      libmedia \
@@ -11,8 +11,13 @@ index f4e7e68..1b31cb4 100644
      liblog
  
  LOCAL_MODULE := libfmjni
+ LOCAL_MODULE_TAGS := optional
++LOCAL_CFLAGS += -Wno-error -Wno-unused-parameter
+ 
+ include $(BUILD_SHARED_LIBRARY)
+ 
 diff --git a/jni/fmr/common.cpp b/jni/fmr/common.cpp
-index 7a42c97..3136750 100644
+index 859d3b3..3136750 100644
 --- a/jni/fmr/common.cpp
 +++ b/jni/fmr/common.cpp
 @@ -15,13 +15,459 @@
@@ -476,13 +481,12 @@ index 7a42c97..3136750 100644
  
  int COM_open_dev(const char *pname, int *fd)
  {
-@@ -34,9 +480,28 @@ int COM_open_dev(const char *pname, int *fd)
+@@ -34,8 +480,28 @@ int COM_open_dev(const char *pname, int *fd)
      LOGI("COM_open_dev start\n");
      tmp = open(pname, O_RDWR);
      if (tmp < 0) {
--        LOGI("Open %s failed (%s), opening virtual FM device for BCM2076\n", pname, strerror(errno));
--        tmp = open("/dev/null", O_RDWR);
--        ret = 0;
+-        LOGE("Open %s failed, %s\n", pname, strerror(errno));
+-        ret = -ERR_INVALID_FD;
 +        LOGI("Open %s failed (%s), connecting to /dev/socket/fm/brcm_fm_hci\n", pname, strerror(errno));
 +        int sock = socket(AF_UNIX, SOCK_STREAM, 0);
 +        if (sock >= 0) {
@@ -508,7 +512,7 @@ index 7a42c97..3136750 100644
      }
      *fd = tmp;
      LOGI("%s, [fd=%d] [ret=%d]\n", __func__, *fd, ret);
-@@ -48,7 +513,12 @@ int COM_close_dev(int fd)
+@@ -47,7 +513,12 @@ int COM_close_dev(int fd)
      int ret = 0;
  
      LOGI("COM_close_dev start\n");
@@ -522,13 +526,13 @@ index 7a42c97..3136750 100644
      if (ret) {
          LOGE("%s, failed\n", __func__);
      }
-@@ -69,10 +539,40 @@ int COM_pwr_up(int fd, int band, int freq)
+@@ -68,9 +539,40 @@ int COM_pwr_up(int fd, int band, int freq)
      parm.hilo = FM_AUTO_HILO_OFF;
      parm.space = FM_SEEK_SPACE;
  
 -    ret = ioctl(fd, FM_IOCTL_POWERUP, &parm);
 -    if (ret) {
--        LOGW("%s ioctl fallback, emulating BCM2076 powerup\n", __func__);
+-        LOGE("%s, failed\n", __func__);
 +    if (fd >= 0 && fd == s_fm_sock) {
 +        LOGI("BCM2076B1: Initializing FM Radio registers (0xFC15)\n");
 +        g_stopscan = 0;
@@ -557,7 +561,7 @@ index 7a42c97..3136750 100644
 +        uint32_t freq_khz = (uint32_t)freq * 100;
 +        if (bcm_fm_tune_khz(fd, freq_khz) < 0) return -1;
 +        usleep(60000);
-         ret = 0;
++        ret = 0;
 +    } else {
 +        ret = ioctl(fd, FM_IOCTL_POWERUP, &parm);
 +        if (ret) {
@@ -566,14 +570,13 @@ index 7a42c97..3136750 100644
      }
      LOGD("%s, [fd=%d] [ret=%d]\n", __func__, fd, ret);
      return ret;
-@@ -82,10 +582,16 @@ int COM_pwr_down(int fd, int type)
+@@ -80,9 +582,16 @@ int COM_pwr_down(int fd, int type)
  {
      int ret = 0;
      LOGI("%s, [type=%d]\n", __func__, type);
 -    ret = ioctl(fd, FM_IOCTL_POWERDOWN, &type);
 -    if (ret) {
--        LOGW("%s ioctl fallback, emulating BCM2076 powerdown\n", __func__);
--        ret = 0;
+-        LOGE("%s, failed\n", __func__);
 +    if (fd >= 0 && fd == s_fm_sock) {
 +        LOGI("BCM2076B1: Powering down FM (0xFC15)\n");
 +        android::AudioSystem::setParameters(android::String8("fm_route=disabled;route-fm=off"));
@@ -587,14 +590,13 @@ index 7a42c97..3136750 100644
      }
      LOGD("%s, [fd=%d] [ret=%d]\n", __func__, fd, ret);
      return ret;
-@@ -189,10 +695,27 @@ int COM_tune(int fd, int freq, int band)
+@@ -186,9 +695,27 @@ int COM_tune(int fd, int freq, int band)
      parm.hilo = FM_AUTO_HILO_OFF;
      parm.space = FM_SEEK_SPACE;
  
 -    ret = ioctl(fd, FM_IOCTL_TUNE, &parm);
 -    if (ret) {
--        LOGW("%s ioctl fallback, emulating BCM2076 tune [freq=%d]\n", __func__, freq);
--        ret = 0;
+-        LOGE("%s, failed\n", __func__);
 +    if (fd >= 0 && fd == s_fm_sock) {
 +        uint32_t freq_khz = (uint32_t)freq * 100;
 +        LOGI("BCM2076B1: Tuning to %u kHz (0xFC15)\n", freq_khz);
@@ -619,7 +621,7 @@ index 7a42c97..3136750 100644
      }
      LOGD("%s, [fd=%d] [freq=%d] [ret=%d]\n", __func__, fd, freq, ret);
      return ret;
-@@ -203,6 +726,56 @@ int COM_seek(int fd, int *freq, int band, int dir, int lev)
+@@ -199,6 +726,56 @@ int COM_seek(int fd, int *freq, int band, int dir, int lev)
      int ret = 0;
      struct fm_seek_parm parm;
  
@@ -676,17 +678,11 @@ index 7a42c97..3136750 100644
      bzero(&parm, sizeof(struct fm_tune_parm));
  
      parm.band = band;
-@@ -220,27 +793,106 @@ int COM_seek(int fd, int *freq, int band, int dir, int lev)
+@@ -215,20 +792,107 @@ int COM_seek(int fd, int *freq, int band, int dir, int lev)
+     ret = ioctl(fd, FM_IOCTL_SEEK, &parm);
      if (ret == 0) {
          *freq = parm.freq;
-     } else {
--        LOGW("%s ioctl fallback, emulating seek\n", __func__);
--        if (dir == 1) {
--            *freq = (*freq >= 1080) ? 875 : *freq + 1;
--        } else {
--            *freq = (*freq <= 875) ? 1080 : *freq - 1;
--        }
--        ret = 0;
++    } else {
 +        LOGE("%s ioctl failed: %s\n", __func__, strerror(errno));
      }
      LOGD("%s, [fd=%d] [ret=%d]\n", __func__, fd, ret);
@@ -787,12 +783,12 @@ index 7a42c97..3136750 100644
 +    uint32_t tmp = (uint32_t)clamped;
 +    int ret = ioctl(fd, FM_IOCTL_SETVOL, &tmp);
      if (ret) {
--        ret = 0;
+-        LOGE("%s, failed\n", __func__);
 +        LOGE("%s ioctl failed: %s\n", __func__, strerror(errno));
      }
      LOGD("%s, [fd=%d] [ret=%d]\n", __func__, fd, ret);
      return ret;
-@@ -250,10 +902,18 @@ int COM_is_fm_pwrup(int fd, int *pwrup)
+@@ -238,9 +902,18 @@ int COM_is_fm_pwrup(int fd, int *pwrup)
  {
      int ret = 0;
  
@@ -807,13 +803,12 @@ index 7a42c97..3136750 100644
 +
      ret = ioctl(fd, FM_IOCTL_IS_FM_POWERED_UP, pwrup);
      if (ret) {
--        *pwrup = 1;
--        ret = 0;
+-        LOGE("%s, failed\n", __func__);
 +        LOGE("%s ioctl failed: %s\n", __func__, strerror(errno));
      }
      LOGD("%s, [fd=%d] [ret=%d]\n", __func__, fd, ret);
      return ret;
-@@ -280,6 +940,11 @@ int COM_is_rdsrx_support(int fd, int *supt)
+@@ -267,6 +940,11 @@ int COM_is_rdsrx_support(int fd, int *supt)
          return ret;
      }
  
@@ -825,7 +820,7 @@ index 7a42c97..3136750 100644
      ret = ioctl(fd, FM_IOCTL_RDS_SUPPORT, &support);
      if (ret) {
          LOGE("FM FM_IOCTL_RDS_SUPPORT fail, errno = %d\n", errno);
-@@ -295,6 +960,10 @@ int COM_is_rdsrx_support(int fd, int *supt)
+@@ -282,6 +960,10 @@ int COM_is_rdsrx_support(int fd, int *supt)
  int COM_pre_search(int fd)
  {
      fm_s32 ret = 0;
@@ -836,7 +831,7 @@ index 7a42c97..3136750 100644
      ret = ioctl(fd, FM_IOCTL_PRE_SEARCH, 0);
      LOGD("COM_pre_search:%d\n",ret);
      return ret;
-@@ -303,6 +972,9 @@ int COM_pre_search(int fd)
+@@ -290,6 +972,9 @@ int COM_pre_search(int fd)
  int COM_restore_search(int fd)
  {
      fm_s32 ret = 0;
@@ -846,7 +841,7 @@ index 7a42c97..3136750 100644
      ret = ioctl(fd, FM_IOCTL_RESTORE_SEARCH, 0);
      LOGD("COM_restore_search:%d\n",ret);
      return ret;
-@@ -312,11 +984,31 @@ int COM_restore_search(int fd)
+@@ -299,11 +984,31 @@ int COM_restore_search(int fd)
  int COM_Soft_Mute_Tune(int fd, fm_softmute_tune_t *para)
  {
      fm_s32 ret = 0;
@@ -881,7 +876,7 @@ index 7a42c97..3136750 100644
      value.freq = para->freq;
      ret = ioctl(fd, FM_IOCTL_SOFT_MUTE_TUNE, &value);
      if (ret) {
-@@ -384,6 +1076,21 @@ int COM_turn_on_off_rds(int fd, int onoff)
+@@ -371,6 +1076,21 @@ int COM_turn_on_off_rds(int fd, int onoff)
      uint16_t rds_on = -1;
  
      LOGD("Rdsset start\n");
@@ -903,7 +898,7 @@ index 7a42c97..3136750 100644
      if (onoff == FMR_RDS_ON) {
          rds_on = 1;
          ret = ioctl(fd, FM_IOCTL_RDS_ONOFF, &rds_on);
-@@ -411,11 +1118,14 @@ int COM_get_chip_id(int fd, int *chipid)
+@@ -398,10 +1118,16 @@ int COM_get_chip_id(int fd, int *chipid)
  
      FMR_ASSERT(chipid);
  
@@ -913,15 +908,16 @@ index 7a42c97..3136750 100644
 +    }
 +
      ret = ioctl(fd, FM_IOCTL_GETCHIPID, &tmp);
+-    *chipid = (int)tmp;
      if (ret) {
--        LOGI("%s ioctl fallback, reporting BCM2076B1 (0x2076)\n", __func__);
--        *chipid = 0x2076;
--        ret = 0;
+-        LOGE("%s, failed\n", __func__);
 +        LOGE("%s ioctl failed: %s\n", __func__, strerror(errno));
-     } else {
-         *chipid = (int)tmp;
++    } else {
++        *chipid = (int)tmp;
      }
-@@ -433,6 +1143,125 @@ int COM_read_rds_data(int fd, RDSData_Struct *rds, uint16_t *rds_status)
+     LOGD("%s, [fd=%d] [chipid=%x] [ret=%d]\n", __func__, fd, *chipid, ret);
+     return ret;
+@@ -417,6 +1143,125 @@ int COM_read_rds_data(int fd, RDSData_Struct *rds, uint16_t *rds_status)
      FMR_ASSERT(rds);
      FMR_ASSERT(rds_status);
  
@@ -1047,7 +1043,7 @@ index 7a42c97..3136750 100644
      if (read(fd, rds, sizeof(RDSData_Struct)) == sizeof(RDSData_Struct)) {
          event_status = rds->event_status;
          //memcpy(tmp_ps, &rds->PS_Data.PS[3][0], 8);
-@@ -525,6 +1354,15 @@ int COM_ana_switch(int fd, int antenna)
+@@ -509,6 +1354,15 @@ int COM_ana_switch(int fd, int antenna)
  {
      int ret = 0;
  
@@ -1063,7 +1059,7 @@ index 7a42c97..3136750 100644
      ret = ioctl(fd, FM_IOCTL_ANA_SWITCH, &antenna);
      if (ret < 0) {
          LOGE("%s: fail, ret = %d\n", __func__, ret);
-@@ -565,6 +1403,10 @@ int COM_desense_check(int fd, int freq, int rssi)
+@@ -549,6 +1403,10 @@ int COM_desense_check(int fd, int freq, int rssi)
      int ret = 0;
      fm_desense_check_t parm;
  
@@ -1074,7 +1070,7 @@ index 7a42c97..3136750 100644
      parm.freq = freq;
      parm.rssi = rssi;
      ret = ioctl(fd, FM_IOCTL_DESENSE_CHECK, &parm);
-@@ -584,8 +1426,12 @@ void FM_interface_init(struct fm_cbk_tbl *cbk_tbl)
+@@ -568,8 +1426,12 @@ void FM_interface_init(struct fm_cbk_tbl *cbk_tbl)
      cbk_tbl->close_dev = COM_close_dev;
      cbk_tbl->pwr_up = COM_pwr_up;
      cbk_tbl->pwr_down = COM_pwr_down;
@@ -1122,25 +1118,29 @@ index 9c2ca6f..4161958 100644
  int COM_turn_on_off_rds(int fd, int onoff);
  int COM_get_chip_id(int fd, int *chipid);
 diff --git a/jni/fmr/fmr_core.cpp b/jni/fmr/fmr_core.cpp
-index 1c831cf..9102676 100644
+index 10c2511..9102676 100644
 --- a/jni/fmr/fmr_core.cpp
 +++ b/jni/fmr/fmr_core.cpp
-@@ -60,10 +60,13 @@ int FMR_get_cfgs(int idx)
+@@ -58,8 +58,16 @@ int FMR_get_cfgs(int idx)
+ 
+     FMR_cust_hdler(idx) = dlopen(CUST_LIB_NAME, RTLD_NOW);
      if (FMR_cust_hdler(idx) == NULL) {
-         LOGI("%s: %s not found, using open-source BCM2076B1 defaults\n", __FUNCTION__, CUST_LIB_NAME);
-         pfmr_data[idx]->cfg_data.chip = 0x2076;
+-        LOGE("%s failed, %s\n", __FUNCTION__, dlerror());
+-        //FMR_seterr(ERR_LD_LIB);
++        LOGI("%s: %s not found, using open-source BCM2076B1 defaults\n", __FUNCTION__, CUST_LIB_NAME);
++        pfmr_data[idx]->cfg_data.chip = 0x2076;
 +        pfmr_data[idx]->cfg_data.band = FM_BAND_UE;
-         pfmr_data[idx]->cfg_data.low_band = 875;
-         pfmr_data[idx]->cfg_data.high_band = 1080;
-         pfmr_data[idx]->cfg_data.seek_space = 1;
--        pfmr_data[idx]->cfg_data.max_scan_num = 30;
++        pfmr_data[idx]->cfg_data.low_band = 875;
++        pfmr_data[idx]->cfg_data.high_band = 1080;
++        pfmr_data[idx]->cfg_data.seek_space = 1;
 +        pfmr_data[idx]->cfg_data.max_scan_num = 60;
 +        pfmr_data[idx]->cfg_data.scan_sort = FM_SCAN_SORT_NON;
 +        pfmr_data[idx]->cfg_data.fake_chan = NULL;
-         ret = 0;
++        ret = 0;
      } else {
          *(void **) (&FMR_get_cfg(idx)) = dlsym(FMR_cust_hdler(idx), "CUST_get_cfg");
-@@ -287,6 +290,10 @@ fm_bool FMR_SevereDensense(fm_u16 ChannelNo, fm_s32 RSSI)
+         if (FMR_get_cfg(idx) == NULL) {
+@@ -282,6 +290,10 @@ fm_bool FMR_SevereDensense(fm_u16 ChannelNo, fm_s32 RSSI)
      fm_s32 i = 0, j = 0;
      struct fm_fake_channel_t *chan_info = fmr_data.cfg_data.fake_chan;
  
@@ -1151,7 +1151,7 @@ index 1c831cf..9102676 100644
      ChannelNo /= 10;
  
      for (i=0; i<chan_info->size; i++) {
-@@ -528,6 +535,18 @@ int FMR_seek(int idx, int start_freq, int dir, int *ret_freq)
+@@ -523,6 +535,18 @@ int FMR_seek(int idx, int start_freq, int dir, int *ret_freq)
      fmr_data.scan_stop = fm_false;
      LOGD("seek start freq %d band_channel_no=[%d], seek_space=%d band[%d - %d] dir=%d\n", start_freq, band_channel_no,seek_space,min_freq,max_freq,dir);
  
@@ -1170,7 +1170,7 @@ index 1c831cf..9102676 100644
      ret = FMR_seek_Channel(idx, start_freq, min_freq, max_freq, band_channel_no, seek_space, dir, ret_freq, &rssi);
  
      return ret;
-@@ -551,6 +570,20 @@ int FMR_set_mute(int idx, int mute)
+@@ -546,6 +570,20 @@ int FMR_set_mute(int idx, int mute)
      return ret;
  }
  
@@ -1191,7 +1191,7 @@ index 1c831cf..9102676 100644
  int FMR_is_rdsrx_support(int idx, int *supt)
  {
      int ret = 0;
-@@ -746,6 +779,20 @@ int FMR_scan(int idx, uint16_t *scan_tbl, int *max_cnt)
+@@ -741,6 +779,20 @@ int FMR_scan(int idx, uint16_t *scan_tbl, int *max_cnt)
      fm_u16 Start_Freq = 8750;
      fm_u8 NF_Space = 41;
  
@@ -1212,7 +1212,7 @@ index 1c831cf..9102676 100644
      //FM radio seek space,5:50KHZ; 1:100KHZ; 2:200KHZ
      if (fmr_data.cfg_data.seek_space == 5) {
          seek_space = 5;
-@@ -776,6 +823,9 @@ int FMR_scan(int idx, uint16_t *scan_tbl, int *max_cnt)
+@@ -771,6 +823,9 @@ int FMR_scan(int idx, uint16_t *scan_tbl, int *max_cnt)
  int FMR_stop_scan(int idx)
  {
      fmr_data.scan_stop = fm_true;

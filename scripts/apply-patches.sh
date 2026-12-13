@@ -39,6 +39,7 @@ declare -A PATCH_MAP=(
     ["vendor/lineage"]="vendor-lineage.patch"
 )
 
+FAILED=0
 for rel in "${!PATCH_MAP[@]}"; do
     patch_file="$REPO_ROOT/patches/${PATCH_MAP[$rel]}"
     target="$TREE/$rel"
@@ -49,9 +50,18 @@ for rel in "${!PATCH_MAP[@]}"; do
     if git -C "$target" apply --check "$patch_file" 2>/dev/null; then
         echo "APPLY: $rel <- ${PATCH_MAP[$rel]}"
         git -C "$target" apply "$patch_file"
+    elif git -C "$target" apply --reverse --check "$patch_file" 2>/dev/null; then
+        echo "SKIP (already applied): $rel <- ${PATCH_MAP[$rel]}"
     else
-        echo "WARN: ${PATCH_MAP[$rel]} already applied or conflicts in $rel"
+        echo "ERROR: ${PATCH_MAP[$rel]} failed to apply in $rel:" >&2
+        git -C "$target" apply --check "$patch_file" || true
+        FAILED=1
     fi
 done
+
+if [ "$FAILED" -ne 0 ]; then
+    echo "ERROR: One or more patches failed to apply cleanly." >&2
+    exit 1
+fi
 
 echo "Done. For tzdata2026f, download tzdata2026f.tar.gz into system/timezone/input_data/iana/original/ and run system/timezone/update-tzdata.py (with LC_ALL=C)."
