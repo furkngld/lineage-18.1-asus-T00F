@@ -1,3 +1,7 @@
 allow untrusted_app asus_tee_device:chr_file rw_file_perms;
 allow untrusted_app cpuinfo_file:file { mounton };
 allow untrusted_app cpuinfo_file:file r_file_perms;
+
+# Houdini ARM translation and third-party ARMv7 native loaders (e.g. ByteDance ShadowHook/esolib)
+# require execmod on app-owned .so libraries for targetSdk >= 28 apps in Enforcing mode.
+allow untrusted_app_all { apk_data_file app_data_file asec_public_file }:file execmod;

@@ -398,6 +398,489 @@ index 9e3fcc401ff..29a987bbe24 100644
          return useQsMediaPlayer(context) && flag > 0;
      }
  }
+diff --git a/services/core/java/com/android/server/NetworkTimeUpdateService.java b/services/core/java/com/android/server/NetworkTimeUpdateService.java
+index c34dd984f86..e139925725e 100644
+--- a/services/core/java/com/android/server/NetworkTimeUpdateService.java
++++ b/services/core/java/com/android/server/NetworkTimeUpdateService.java
+@@ -26,10 +26,16 @@ import android.content.Context;
+ import android.content.Intent;
+ import android.content.IntentFilter;
+ import android.database.ContentObserver;
++import android.location.Address;
++import android.location.Geocoder;
++import android.location.Location;
++import android.location.LocationListener;
++import android.location.LocationManager;
+ import android.net.ConnectivityManager;
+ import android.net.ConnectivityManager.NetworkCallback;
+ import android.net.Network;
+ import android.os.Binder;
++import android.os.Bundle;
+ import android.os.Handler;
+ import android.os.HandlerThread;
+ import android.os.Looper;
+@@ -43,9 +49,23 @@ import android.util.NtpTrustedTime;
+ import android.util.TimeUtils;
+ 
+ import com.android.internal.util.DumpUtils;
++import com.android.server.timezonedetector.TimeZoneDetectorService;
+ 
++import libcore.timezone.CountryTimeZones;
++import libcore.timezone.TimeZoneFinder;
++
++import org.json.JSONObject;
++
++import java.io.BufferedReader;
+ import java.io.FileDescriptor;
++import java.io.InputStreamReader;
+ import java.io.PrintWriter;
++import java.net.HttpURLConnection;
++import java.net.URL;
++import java.nio.charset.StandardCharsets;
++import java.util.List;
++import java.util.Locale;
++import java.util.TimeZone;
+ 
+ /**
+  * Monitors the network time. If looking up the network time fails for some reason, it tries a few
+@@ -63,6 +83,22 @@ public class NetworkTimeUpdateService extends Binder {
+     private static final int EVENT_AUTO_TIME_ENABLED = 1;
+     private static final int EVENT_POLL_NETWORK_TIME = 2;
+     private static final int EVENT_NETWORK_CHANGED = 3;
++    private static final int EVENT_AUTO_TIME_ZONE_ENABLED = 4;
++    private static final int EVENT_LOCATION_CHANGED = 5;
++    private static final int EVENT_RETRY_TIME_ZONE = 6;
++
++    private static final long TIME_ZONE_POLL_INTERVAL_MS = 6L * 60L * 60L * 1000L;
++    private static final long TIME_ZONE_RETRY_DELAY_MS = 15_000L;
++    private static final int TIME_ZONE_RETRY_MAX = 3;
++    private static final int TIME_ZONE_HTTP_TIMEOUT_MS = 5_000;
++    private static final int TIME_ZONE_MAX_RESPONSE_BYTES = 16 * 1024;
++    private static final long LOCATION_MIN_TIME_MS = 10L * 60L * 1000L;
++    private static final float LOCATION_MIN_DISTANCE_METERS = 10_000f;
++
++    private static final String PRIMARY_IP_TZ_URL = "https://ipwho.is/?fields=timezone";
++    private static final String BACKUP_IP_TZ_URL = "https://get.geojs.io/v1/ip/geo.json";
++    private static final String COORDINATE_TZ_URL_FORMAT =
++            "https://timeapi.io/api/TimeZone/coordinate?latitude=%.4f&longitude=%.4f";
+ 
+     private static final String ACTION_POLL =
+             "com.android.server.NetworkTimeUpdateService.action.POLL";
+@@ -82,7 +118,15 @@ public class NetworkTimeUpdateService extends Binder {
+     // NTP lookup is done on this thread and handler
+     private Handler mHandler;
+     private AutoTimeSettingObserver mAutoTimeSettingObserver;
++    private AutoTimeZoneSettingObserver mAutoTimeZoneSettingObserver;
+     private NetworkTimeUpdateCallback mNetworkTimeUpdateCallback;
++    private PassiveLocationListener mPassiveLocationListener;
++
++    private volatile String mLastNetworkTimeZoneId;
++    private volatile String mLastNetworkTimeZoneSource;
++    private volatile long mLastNetworkTimeZoneFetchElapsedMs = -1L;
++    private int mTimeZoneRetryCounter;
++    private Location mLastLocation;
+ 
+     // Normal polling frequency
+     private final long mPollingIntervalMs;
+@@ -129,6 +173,30 @@ public class NetworkTimeUpdateService extends Binder {
+         mAutoTimeSettingObserver = new AutoTimeSettingObserver(mContext, mHandler,
+                 EVENT_AUTO_TIME_ENABLED);
+         mAutoTimeSettingObserver.observe();
++
++        mAutoTimeZoneSettingObserver = new AutoTimeZoneSettingObserver(mContext, mHandler,
++                EVENT_AUTO_TIME_ZONE_ENABLED);
++        mAutoTimeZoneSettingObserver.observe();
++
++        registerPassiveLocationListener();
++    }
++
++    private void registerPassiveLocationListener() {
++        try {
++            LocationManager lm = mContext.getSystemService(LocationManager.class);
++            if (lm == null || !lm.isProviderEnabled(LocationManager.PASSIVE_PROVIDER)) {
++                return;
++            }
++            mPassiveLocationListener = new PassiveLocationListener();
++            lm.requestLocationUpdates(
++                    LocationManager.PASSIVE_PROVIDER,
++                    LOCATION_MIN_TIME_MS,
++                    LOCATION_MIN_DISTANCE_METERS,
++                    mPassiveLocationListener,
++                    mHandler.getLooper());
++        } catch (Exception e) {
++            Log.w(TAG, "Unable to register passive location listener for auto time zone", e);
++        }
+     }
+ 
+     private void registerForAlarms() {
+@@ -182,6 +250,268 @@ public class NetworkTimeUpdateService extends Binder {
+                 resetAlarm(mPollingIntervalMs);
+             }
+         }
++
++        if (event == EVENT_NETWORK_CHANGED || event == EVENT_POLL_NETWORK_TIME) {
++            onPollNetworkTimeZoneUnderWakeLock(event);
++        }
++    }
++
++    private boolean isAutomaticTimeZoneEnabled() {
++        ContentResolver resolver = mContext.getContentResolver();
++        return Settings.Global.getInt(resolver, Settings.Global.AUTO_TIME_ZONE, 1) != 0;
++    }
++
++    private void onPollNetworkTimeZone(int event) {
++        if (mDefaultNetwork == null || !isAutomaticTimeZoneEnabled()) return;
++        mWakeLock.acquire(20_000L);
++        try {
++            onPollNetworkTimeZoneUnderWakeLock(event);
++        } finally {
++            if (mWakeLock.isHeld()) {
++                mWakeLock.release();
++            }
++        }
++    }
++
++    private void onPollNetworkTimeZoneUnderWakeLock(int event) {
++        if (!isAutomaticTimeZoneEnabled()) return;
++        Network network = mDefaultNetwork;
++        if (network == null) return;
++
++        long now = SystemClock.elapsedRealtime();
++        boolean stale = mLastNetworkTimeZoneId == null
++                || mLastNetworkTimeZoneFetchElapsedMs < 0
++                || (now - mLastNetworkTimeZoneFetchElapsedMs) >= TIME_ZONE_POLL_INTERVAL_MS;
++
++        if (event == EVENT_AUTO_TIME_ZONE_ENABLED && !stale && mLastNetworkTimeZoneId != null) {
++            suggestResolvedTimeZone(
++                    mLastNetworkTimeZoneId,
++                    "cached(" + mLastNetworkTimeZoneSource + "), event=" + event);
++            return;
++        }
++
++        boolean force = (event == EVENT_NETWORK_CHANGED
++                || event == EVENT_AUTO_TIME_ZONE_ENABLED
++                || event == EVENT_RETRY_TIME_ZONE);
++        if (!stale && !force) {
++            return;
++        }
++
++        String zoneId = null;
++        String source = null;
++
++        if (mLastLocation != null) {
++            zoneId = resolveTimeZoneFromCoordinates(network, mLastLocation);
++            if (zoneId != null) {
++                source = "location-coord-https";
++            }
++        }
++
++        if (zoneId == null) {
++            String[] ipResult = resolveTimeZoneFromIp(network);
++            if (ipResult != null) {
++                zoneId = ipResult[0];
++                source = ipResult[1];
++            }
++        }
++
++        if (zoneId != null) {
++            mLastNetworkTimeZoneId = zoneId;
++            mLastNetworkTimeZoneSource = source;
++            mLastNetworkTimeZoneFetchElapsedMs = SystemClock.elapsedRealtime();
++            mTimeZoneRetryCounter = 0;
++            mHandler.removeMessages(EVENT_RETRY_TIME_ZONE);
++            suggestResolvedTimeZone(zoneId, source + ", event=" + event);
++        } else if (mLastNetworkTimeZoneId == null && mTimeZoneRetryCounter < TIME_ZONE_RETRY_MAX) {
++            mTimeZoneRetryCounter++;
++            mHandler.removeMessages(EVENT_RETRY_TIME_ZONE);
++            mHandler.sendEmptyMessageDelayed(EVENT_RETRY_TIME_ZONE, TIME_ZONE_RETRY_DELAY_MS);
++        }
++    }
++
++    private void onLocationChangedForTimeZone(Location location) {
++        if (location == null) return;
++        mLastLocation = location;
++        if (!isAutomaticTimeZoneEnabled()) return;
++
++        mWakeLock.acquire(15_000L);
++        try {
++            String zoneId = null;
++            String source = null;
++
++            Network network = mDefaultNetwork;
++            if (network != null) {
++                zoneId = resolveTimeZoneFromCoordinates(network, location);
++                if (zoneId != null) {
++                    source = "location-coord-https";
++                }
++            }
++
++            if (zoneId == null) {
++                zoneId = resolveTimeZoneFromGeocoder(location);
++                if (zoneId != null) {
++                    source = "location-geocoder";
++                }
++            }
++
++            if (zoneId != null) {
++                mLastNetworkTimeZoneId = zoneId;
++                mLastNetworkTimeZoneSource = source;
++                mLastNetworkTimeZoneFetchElapsedMs = SystemClock.elapsedRealtime();
++                mTimeZoneRetryCounter = 0;
++                mHandler.removeMessages(EVENT_RETRY_TIME_ZONE);
++                suggestResolvedTimeZone(zoneId, source);
++            }
++        } finally {
++            if (mWakeLock.isHeld()) {
++                mWakeLock.release();
++            }
++        }
++    }
++
++    private void suggestResolvedTimeZone(String zoneId, String debugInfo) {
++        TimeZoneDetectorService tzService = LocalServices.getService(TimeZoneDetectorService.class);
++        if (tzService == null) {
++            Log.w(TAG, "TimeZoneDetectorService local service unavailable");
++            return;
++        }
++        Log.i(TAG, "Suggesting automatic time zone: " + zoneId + " (" + debugInfo + ")");
++        tzService.suggestNetworkTimeZone(zoneId, debugInfo);
++    }
++
++    private String[] resolveTimeZoneFromIp(Network network) {
++        try {
++            JSONObject primary = fetchHttpsJson(network, PRIMARY_IP_TZ_URL);
++            if (primary != null) {
++                JSONObject tzObj = primary.optJSONObject("timezone");
++                String zoneId = tzObj != null ? tzObj.optString("id", null) : null;
++                if (isValidTimeZoneId(zoneId)) {
++                    return new String[] { zoneId, "ip-ipwho.is" };
++                }
++            }
++        } catch (Exception e) {
++            Log.w(TAG, "Primary IP time zone lookup failed: " + e.getMessage());
++        }
++
++        try {
++            JSONObject backup = fetchHttpsJson(network, BACKUP_IP_TZ_URL);
++            if (backup != null) {
++                String zoneId = backup.optString("timezone", null);
++                if (isValidTimeZoneId(zoneId)) {
++                    return new String[] { zoneId, "ip-geojs.io" };
++                }
++                String cc = backup.optString("country_code", null);
++                String ccZone = resolveSingleZoneForCountry(cc);
++                if (ccZone != null) {
++                    return new String[] { ccZone, "ip-geojs.io-cc:" + cc };
++                }
++            }
++        } catch (Exception e) {
++            Log.w(TAG, "Backup IP time zone lookup failed: " + e.getMessage());
++        }
++
++        return null;
++    }
++
++    private String resolveTimeZoneFromCoordinates(Network network, Location location) {
++        try {
++            String url = String.format(
++                    Locale.US,
++                    COORDINATE_TZ_URL_FORMAT,
++                    location.getLatitude(),
++                    location.getLongitude());
++            JSONObject resp = fetchHttpsJson(network, url);
++            if (resp != null) {
++                String zoneId = resp.optString("timeZone", null);
++                if (isValidTimeZoneId(zoneId)) {
++                    return zoneId;
++                }
++            }
++        } catch (Exception e) {
++            Log.w(TAG, "Coordinate time zone lookup failed: " + e.getMessage());
++        }
++        return null;
++    }
++
++    private String resolveTimeZoneFromGeocoder(Location location) {
++        try {
++            if (!Geocoder.isPresent()) return null;
++            Geocoder geocoder = new Geocoder(mContext, Locale.US);
++            List<Address> addresses = geocoder.getFromLocation(
++                    location.getLatitude(), location.getLongitude(), 1);
++            if (addresses != null && !addresses.isEmpty()) {
++                return resolveSingleZoneForCountry(addresses.get(0).getCountryCode());
++            }
++        } catch (Exception e) {
++            Log.w(TAG, "Geocoder time zone lookup failed: " + e.getMessage());
++        }
++        return null;
++    }
++
++    private static String resolveSingleZoneForCountry(String isoCountryCode) {
++        if (isoCountryCode == null || isoCountryCode.isEmpty()) return null;
++        try {
++            CountryTimeZones ctz = TimeZoneFinder.getInstance()
++                    .lookupCountryTimeZones(isoCountryCode);
++            if (ctz == null) return null;
++            String defaultId = ctz.getDefaultTimeZoneId();
++            if (!isValidTimeZoneId(defaultId)) return null;
++            List<CountryTimeZones.TimeZoneMapping> mappings =
++                    ctz.getEffectiveTimeZoneMappingsAt(System.currentTimeMillis());
++            if (mappings != null && mappings.size() == 1) {
++                return defaultId;
++            }
++        } catch (Exception e) {
++            Log.w(TAG, "Country time zone lookup failed for " + isoCountryCode, e);
++        }
++        return null;
++    }
++
++    private static boolean isValidTimeZoneId(String zoneId) {
++        if (zoneId == null || zoneId.isEmpty() || !zoneId.contains("/")) {
++            return false;
++        }
++        TimeZone tz = TimeZone.getTimeZone(zoneId);
++        return tz != null && zoneId.equals(tz.getID());
++    }
++
++    private static JSONObject fetchHttpsJson(Network network, String urlString) throws Exception {
++        HttpURLConnection conn = null;
++        try {
++            URL url = new URL(urlString);
++            conn = (HttpURLConnection) network.openConnection(url);
++            conn.setConnectTimeout(TIME_ZONE_HTTP_TIMEOUT_MS);
++            conn.setReadTimeout(TIME_ZONE_HTTP_TIMEOUT_MS);
++            conn.setInstanceFollowRedirects(true);
++            conn.setUseCaches(false);
++            conn.setRequestMethod("GET");
++            conn.setRequestProperty("Accept", "application/json");
++            conn.setRequestProperty("User-Agent", "Android-TimeZoneDetector/1.0");
++
++            int code = conn.getResponseCode();
++            if (code != HttpURLConnection.HTTP_OK) {
++                return null;
++            }
++
++            StringBuilder sb = new StringBuilder();
++            try (BufferedReader reader = new BufferedReader(
++                    new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
++                char[] buf = new char[1024];
++                int n;
++                while ((n = reader.read(buf)) != -1) {
++                    if (sb.length() + n > TIME_ZONE_MAX_RESPONSE_BYTES) {
++                        sb.append(buf, 0, TIME_ZONE_MAX_RESPONSE_BYTES - sb.length());
++                        break;
++                    }
++                    sb.append(buf, 0, n);
++                }
++            }
++            return new JSONObject(sb.toString());
++        } finally {
++            if (conn != null) {
++                conn.disconnect();
++            }
++        }
+     }
+ 
+     /**
+@@ -211,22 +541,52 @@ public class NetworkTimeUpdateService extends Binder {
+                 case EVENT_NETWORK_CHANGED:
+                     onPollNetworkTime(msg.what);
+                     break;
++                case EVENT_AUTO_TIME_ZONE_ENABLED:
++                case EVENT_RETRY_TIME_ZONE:
++                    onPollNetworkTimeZone(msg.what);
++                    break;
++                case EVENT_LOCATION_CHANGED:
++                    onLocationChangedForTimeZone((Location) msg.obj);
++                    break;
+             }
+         }
+     }
+ 
++    private class PassiveLocationListener implements LocationListener {
++        @Override
++        public void onLocationChanged(Location location) {
++            if (location != null) {
++                mHandler.obtainMessage(EVENT_LOCATION_CHANGED, location).sendToTarget();
++            }
++        }
++
++        @Override
++        public void onStatusChanged(String provider, int status, Bundle extras) {}
++
++        @Override
++        public void onProviderEnabled(String provider) {}
++
++        @Override
++        public void onProviderDisabled(String provider) {}
++    }
++
+     private class NetworkTimeUpdateCallback extends NetworkCallback {
+         @Override
+         public void onAvailable(Network network) {
+             Log.d(TAG, String.format("New default network %s; checking time.", network));
+             mDefaultNetwork = network;
++            mTimeZoneRetryCounter = 0;
++            mHandler.removeMessages(EVENT_RETRY_TIME_ZONE);
+             // Running on mHandler so invoke directly.
+             onPollNetworkTime(EVENT_NETWORK_CHANGED);
+         }
+ 
+         @Override
+         public void onLost(Network network) {
+-            if (network.equals(mDefaultNetwork)) mDefaultNetwork = null;
++            if (network.equals(mDefaultNetwork)) {
++                mDefaultNetwork = null;
++                mHandler.removeMessages(EVENT_RETRY_TIME_ZONE);
++            }
+         }
+     }
+ 
+@@ -269,6 +629,34 @@ public class NetworkTimeUpdateService extends Binder {
+         }
+     }
+ 
++    private static class AutoTimeZoneSettingObserver extends ContentObserver {
++
++        private final Context mContext;
++        private final int mMsg;
++        private final Handler mHandler;
++
++        AutoTimeZoneSettingObserver(Context context, Handler handler, int msg) {
++            super(handler);
++            mContext = context;
++            mHandler = handler;
++            mMsg = msg;
++        }
++
++        void observe() {
++            ContentResolver resolver = mContext.getContentResolver();
++            resolver.registerContentObserver(
++                    Settings.Global.getUriFor(Settings.Global.AUTO_TIME_ZONE), false, this);
++        }
++
++        @Override
++        public void onChange(boolean selfChange) {
++            ContentResolver resolver = mContext.getContentResolver();
++            if (Settings.Global.getInt(resolver, Settings.Global.AUTO_TIME_ZONE, 1) != 0) {
++                mHandler.obtainMessage(mMsg).sendToTarget();
++            }
++        }
++    }
++
+     @Override
+     protected void dump(FileDescriptor fd, PrintWriter pw, String[] args) {
+         if (!DumpUtils.checkDumpPermission(mContext, TAG, pw)) return;
+@@ -283,6 +671,9 @@ public class NetworkTimeUpdateService extends Binder {
+         if (ntpResult != null) {
+             pw.println("NTP result age: " + ntpResult.getAgeMillis());
+         }
++        pw.println("Last network/location time zone: " + mLastNetworkTimeZoneId
++                + " (source=" + mLastNetworkTimeZoneSource
++                + ", elapsedMs=" + mLastNetworkTimeZoneFetchElapsedMs + ")");
+         pw.println();
+     }
+ }
 diff --git a/services/core/java/com/android/server/WiredAccessoryManager.java b/services/core/java/com/android/server/WiredAccessoryManager.java
 index e4600330f2e..1fbb8915b53 100644
 --- a/services/core/java/com/android/server/WiredAccessoryManager.java
@@ -462,3 +945,197 @@ index 28724e2ebe9..00c36ded1b5 100644
  
      /** Amount of time (in milliseconds) a toast window can be shown. */
      public static final int TOAST_WINDOW_TIMEOUT = 3500; // 3.5 seconds
+diff --git a/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorService.java b/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorService.java
+index fc525840368..14be49f6479 100644
+--- a/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorService.java
++++ b/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorService.java
+@@ -60,6 +60,9 @@ public final class TimeZoneDetectorService extends ITimeZoneDetectorService.Stub
+             // Publish the binder service so it can be accessed from other (appropriately
+             // permissioned) processes.
+             publishBinderService(Context.TIME_ZONE_DETECTOR_SERVICE, service);
++            // Also publish locally so in-process system services (e.g. NetworkTimeUpdateService)
++            // can supply network/location-derived time zone fallback suggestions.
++            publishLocalService(TimeZoneDetectorService.class, service);
+         }
+     }
+ 
+@@ -110,6 +113,17 @@ public final class TimeZoneDetectorService extends ITimeZoneDetectorService.Stub
+         mHandler.post(() -> mTimeZoneDetectorStrategy.suggestTelephonyTimeZone(timeZoneSuggestion));
+     }
+ 
++    /**
++     * Suggests a network/location-derived time zone from inside {@code system_server}.
++     * Used as an automatic fallback when no SIM/telephony time zone signal is available.
++     */
++    public void suggestNetworkTimeZone(@NonNull String zoneId, @NonNull String debugInfo) {
++        Objects.requireNonNull(zoneId);
++        Objects.requireNonNull(debugInfo);
++
++        mHandler.post(() -> mTimeZoneDetectorStrategy.suggestNetworkTimeZone(zoneId, debugInfo));
++    }
++
+     @Override
+     protected void dump(@NonNull FileDescriptor fd, @NonNull PrintWriter pw,
+             @Nullable String[] args) {
+diff --git a/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorStrategy.java b/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorStrategy.java
+index e0b3ad526f3..c8b370231a4 100644
+--- a/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorStrategy.java
++++ b/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorStrategy.java
+@@ -50,6 +50,12 @@ public interface TimeZoneDetectorStrategy {
+      */
+     void suggestTelephonyTimeZone(@NonNull TelephonyTimeZoneSuggestion suggestion);
+ 
++    /**
++     * Suggests a time zone for the device derived from network/location geolocation (used as
++     * an automatic fallback when no usable telephony time zone suggestion is available).
++     */
++    default void suggestNetworkTimeZone(@NonNull String zoneId, @NonNull String debugInfo) {}
++
+     /**
+      * Called when there has been a change to the automatic time zone detection setting.
+      */
+diff --git a/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorStrategyImpl.java b/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorStrategyImpl.java
+index d318b1a4732..64d49cfc68b 100644
+--- a/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorStrategyImpl.java
++++ b/services/core/java/com/android/server/timezonedetector/TimeZoneDetectorStrategyImpl.java
+@@ -91,7 +91,7 @@ public final class TimeZoneDetectorStrategyImpl implements TimeZoneDetectorStrat
+     private static final String LOG_TAG = "TimeZoneDetectorStrategy";
+     private static final boolean DBG = false;
+ 
+-    @IntDef({ ORIGIN_TELEPHONY, ORIGIN_MANUAL })
++    @IntDef({ ORIGIN_TELEPHONY, ORIGIN_MANUAL, ORIGIN_NETWORK })
+     @Retention(RetentionPolicy.SOURCE)
+     public @interface Origin {}
+ 
+@@ -103,6 +103,10 @@ public final class TimeZoneDetectorStrategyImpl implements TimeZoneDetectorStrat
+     @Origin
+     private static final int ORIGIN_MANUAL = 2;
+ 
++    /** Used when a time zone originated from network/location geolocation fallback. */
++    @Origin
++    private static final int ORIGIN_NETWORK = 3;
++
+     /**
+      * The abstract score for an empty or invalid telephony suggestion.
+      *
+@@ -185,6 +189,14 @@ public final class TimeZoneDetectorStrategyImpl implements TimeZoneDetectorStrat
+     private ArrayMapWithHistory<Integer, QualifiedTelephonyTimeZoneSuggestion>
+             mSuggestionBySlotIndex = new ArrayMapWithHistory<>(KEEP_SUGGESTION_HISTORY_SIZE);
+ 
++    @GuardedBy("this")
++    @Nullable
++    private String mLastNetworkTimeZoneId;
++
++    @GuardedBy("this")
++    @Nullable
++    private String mLastNetworkTimeZoneDebugInfo;
++
+     /**
+      * Creates a new instance of {@link TimeZoneDetectorStrategyImpl}.
+      */
+@@ -229,6 +241,25 @@ public final class TimeZoneDetectorStrategyImpl implements TimeZoneDetectorStrat
+         doAutoTimeZoneDetection(reason);
+     }
+ 
++    @Override
++    public synchronized void suggestNetworkTimeZone(
++            @NonNull String zoneId, @NonNull String debugInfo) {
++        Objects.requireNonNull(zoneId);
++        Objects.requireNonNull(debugInfo);
++
++        if (DBG) {
++            Slog.d(LOG_TAG, "Network/location time zone suggestion received. zoneId=" + zoneId
++                    + ", debugInfo=" + debugInfo);
++        }
++
++        mLastNetworkTimeZoneId = zoneId;
++        mLastNetworkTimeZoneDebugInfo = debugInfo;
++
++        String reason = "New network/location time zone suggested. zoneId=" + zoneId
++                + ", debugInfo=" + debugInfo;
++        doAutoTimeZoneDetection(reason);
++    }
++
+     private static int scoreTelephonySuggestion(@NonNull TelephonyTimeZoneSuggestion suggestion) {
+         int score;
+         if (suggestion.getZoneId() == null) {
+@@ -266,42 +297,40 @@ public final class TimeZoneDetectorStrategyImpl implements TimeZoneDetectorStrat
+         QualifiedTelephonyTimeZoneSuggestion bestTelephonySuggestion =
+                 findBestTelephonySuggestion();
+ 
+-        // Work out what to do with the best suggestion.
+-        if (bestTelephonySuggestion == null) {
+-            // There is no telephony suggestion available at all. Become un-opinionated.
+-            if (DBG) {
+-                Slog.d(LOG_TAG, "Could not determine time zone: No best telephony suggestion."
+-                        + " detectionReason=" + detectionReason);
+-            }
+-            return;
+-        }
+-
+-        boolean suggestionGoodEnough =
+-                bestTelephonySuggestion.score >= TELEPHONY_SCORE_USAGE_THRESHOLD;
+-        if (!suggestionGoodEnough) {
+-            if (DBG) {
+-                Slog.d(LOG_TAG, "Best suggestion not good enough."
+-                        + " bestTelephonySuggestion=" + bestTelephonySuggestion
+-                        + ", detectionReason=" + detectionReason);
++        // Work out what to do with the best telephony suggestion first (SIM/NITZ takes priority).
++        if (bestTelephonySuggestion != null
++                && bestTelephonySuggestion.score >= TELEPHONY_SCORE_USAGE_THRESHOLD) {
++            // Paranoia: Every suggestion above the SCORE_USAGE_THRESHOLD should have a non-null
++            // time zone ID.
++            String newZoneId = bestTelephonySuggestion.suggestion.getZoneId();
++            if (newZoneId != null) {
++                String cause = "Found good suggestion."
++                        + ", bestTelephonySuggestion=" + bestTelephonySuggestion
++                        + ", detectionReason=" + detectionReason;
++                setDeviceTimeZoneIfRequired(ORIGIN_TELEPHONY, newZoneId, cause);
++                return;
+             }
+-            return;
+-        }
+-
+-        // Paranoia: Every suggestion above the SCORE_USAGE_THRESHOLD should have a non-null time
+-        // zone ID.
+-        String newZoneId = bestTelephonySuggestion.suggestion.getZoneId();
+-        if (newZoneId == null) {
+             Slog.w(LOG_TAG, "Empty zone suggestion scored higher than expected. This is an error:"
+                     + " bestTelephonySuggestion=" + bestTelephonySuggestion
+                     + " detectionReason=" + detectionReason);
++        }
++
++        // Fall back to network/location-derived time zone when no usable telephony signal exists
++        // (e.g. Wi-Fi only / no SIM / RIL without cell-info NITZ).
++        if (mLastNetworkTimeZoneId != null) {
++            String cause = "No usable telephony suggestion; using network/location fallback."
++                    + " zoneId=" + mLastNetworkTimeZoneId
++                    + ", debugInfo=" + mLastNetworkTimeZoneDebugInfo
++                    + ", detectionReason=" + detectionReason;
++            setDeviceTimeZoneIfRequired(ORIGIN_NETWORK, mLastNetworkTimeZoneId, cause);
+             return;
+         }
+ 
+-        String zoneId = bestTelephonySuggestion.suggestion.getZoneId();
+-        String cause = "Found good suggestion."
+-                + ", bestTelephonySuggestion=" + bestTelephonySuggestion
+-                + ", detectionReason=" + detectionReason;
+-        setDeviceTimeZoneIfRequired(ORIGIN_TELEPHONY, zoneId, cause);
++        if (DBG) {
++            Slog.d(LOG_TAG, "Could not determine time zone: No usable telephony or network"
++                    + " suggestion. bestTelephonySuggestion=" + bestTelephonySuggestion
++                    + ", detectionReason=" + detectionReason);
++        }
+     }
+ 
+     @GuardedBy("this")
+@@ -446,6 +475,9 @@ public final class TimeZoneDetectorStrategyImpl implements TimeZoneDetectorStrat
+         ipw.increaseIndent(); // level 2
+         mSuggestionBySlotIndex.dump(ipw);
+         ipw.decreaseIndent(); // level 2
++
++        ipw.println("Last network/location time zone suggestion: zoneId=" + mLastNetworkTimeZoneId
++                + ", debugInfo=" + mLastNetworkTimeZoneDebugInfo);
+         ipw.decreaseIndent(); // level 1
+         ipw.flush();
+     }

@@ -167,6 +167,9 @@ PRODUCT_PACKAGES += \
 PRODUCT_COPY_FILES += \
     device/asus/T00F/configs/gps.conf:system/etc/gps.conf \
     device/asus/T00F/configs/gps.xml:system/etc/gps.xml \
+    device/asus/T00F/configs/gps.xml:system/etc/gpsconfig.xml \
+    device/asus/T00F/configs/gps.xml:system/etc/gpsconfig_NoHULA.xml \
+    device/asus/T00F/configs/gps.xml:system/etc/gpsconfig_HULA.xml \
     device/asus/T00F/configs/gps_logcat.xml:system/etc/gps_logcat.xml \
     device/asus/T00F/configs/gps_rs.xml:system/etc/gps_rs.xml \
     device/asus/T00F/configs/gps_spirent.xml:system/etc/gps_spirent.xml \
