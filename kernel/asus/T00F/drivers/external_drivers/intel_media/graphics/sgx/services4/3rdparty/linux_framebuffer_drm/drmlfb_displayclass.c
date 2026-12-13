@@ -84,6 +84,7 @@ extern int drm_psb_3D_vblank;
 #define MRSTLFB_COMMAND_COUNT		1
 
 #define FLIP_TIMEOUT (HZ/4)
+#define IDLE_LAST_ITEM_TIMEOUT msecs_to_jiffies(30)
 
 /*if panel refresh rate is 60HZ
 * then the max transfer time shoule be smaller
@@ -1679,6 +1680,15 @@ static MRST_BOOL MRSTLFBVSyncIHandler(MRSTLFB_DEVINFO *psDevInfo, int iPipe)
 	if (psSwapChain->ulRemoveIndex != psSwapChain->ulInsertIndex) {
 		mod_timer(&psDevInfo->sFlipTimer, FLIP_TIMEOUT + jiffies);
 		bStatus = MRST_FALSE;
+	} else if (psSwapChain->sLastItem.bValid &&
+		   psSwapChain->sLastItem.bFlipped &&
+		   psSwapChain->sLastItem.bCmdCompleted == MRST_FALSE) {
+		/*
+		 * Queue is empty and the current flip is already scanning out.
+		 * Complete sLastItem after ~2 VSyncs instead of stalling
+		 * triple-buffered BufferQueue fences for the full 250ms watchdog.
+		 */
+		mod_timer(&psDevInfo->sFlipTimer, IDLE_LAST_ITEM_TIMEOUT + jiffies);
 	}
 ExitUnlock:
 	mutex_unlock(&psDevInfo->sSwapChainMutex);

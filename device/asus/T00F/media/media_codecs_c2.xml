@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!--
+     Codec2 software decoder overrides for Intel Atom Z2560 (Clovertrail+):
+     - Enable slow-cpu variant (disables 1080p software AV1 decoder & HEVC/VP9 SW encoders,
+       caps VP9 SW decode to 720p)
+     - Cap software HEVC decode so streaming apps select hardware MSVDX H.264
+       (OMX.Intel.VideoDecoder.AVC) instead of burning 300%+ CPU on software HEVC/ByteVC1.
+-->
+<MediaCodecs>
+    <Settings>
+        <Variant name="slow-cpu" enabled="true" update="true" />
+    </Settings>
+    <Decoders>
+        <MediaCodec name="c2.android.hevc.decoder" type="video/hevc" variant="slow-cpu,!slow-cpu" update="true">
+            <Variant name="slow-cpu">
+                <Limit name="size" min="2x2" max="640x480" />
+                <Limit name="block-count" range="1-4800" />
+                <Limit name="blocks-per-second" range="1-144000" />
+                <Limit name="bitrate" range="1-2000000" />
+            </Variant>
+        </MediaCodec>
+    </Decoders>
+</MediaCodecs>
