@@ -145,7 +145,7 @@ jobs:
           repo init --depth=1 \
             -u https://github.com/LineageOS/android.git \
             -b lineage-18.1 \
-            -g default,-darwin,-mips,-qcom
+            -g default,-darwin,-mips
 
           mkdir -p .repo/local_manifests
           cp "${GITHUB_WORKSPACE}/repo/manifests/slim.xml" .repo/local_manifests/slim.xml
@@ -398,7 +398,7 @@ jobs:
           repo init --depth=1 \
             -u https://github.com/LineageOS/android.git \
             -b lineage-18.1 \
-            -g default,-darwin,-mips,-qcom
+            -g default,-darwin,-mips
 
           mkdir -p .repo/local_manifests
           cp "${GITHUB_WORKSPACE}/repo/manifests/slim.xml" .repo/local_manifests/slim.xml
