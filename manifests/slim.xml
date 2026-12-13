@@ -8,6 +8,5 @@
   <remove-project name="LineageOS/android_external_chromium-webview_prebuilt_x86_64" />
   <remove-project name="kernel/prebuilts/4.19/arm64" />
   <remove-project name="platform/prebuilts/android-emulator" />
-  <remove-project name="platform/prebuilts/gcc/linux-x86/host/x86_64-w64-mingw32-4.8" />
   <remove-project name="platform/prebuilts/qemu-kernel" />
 </manifest>
