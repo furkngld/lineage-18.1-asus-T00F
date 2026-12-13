@@ -110,19 +110,14 @@ jobs:
           sudo docker system prune -af --volumes || true
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential curl flex g++-multilib gcc-multilib \
-            git gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev \
-            lib32z1-dev liblz4-tool libncurses5 libncurses5-dev libsdl1.2-dev \
-            libssl-dev libxml2 libxml2-utils lzop pngcrush python3 \
-            python-is-python3 rsync schedtool squashfs-tools xsltproc zip \
-            zlib1g-dev
+            bc bison build-essential cpio curl flex g++-multilib gcc-multilib \
+            git git-lfs gnupg gperf imagemagick lib32ncurses5-dev \
+            lib32readline-dev lib32z1-dev libelf-dev liblz4-tool libncurses5 \
+            libncurses5-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils \
+            lzop pngcrush python3 python-is-python3 rsync schedtool \
+            squashfs-tools unzip xsltproc zip zlib1g-dev
           sudo apt-get clean
           sudo rm -rf /var/lib/apt/lists/*
-          # Best-effort 4GB zram swap (uses 0 bytes of disk, protects against OOM spikes)
-          if sudo modprobe zram 2>/dev/null && [ -b /dev/zram0 ]; then
-            echo 4G | sudo tee /sys/block/zram0/disksize >/dev/null || true
-            sudo mkswap /dev/zram0 >/dev/null 2>&1 && sudo swapon -p 100 /dev/zram0 || true
-          fi
           nproc
           free -h
           df -h
@@ -163,6 +158,13 @@ jobs:
             repo init --depth=1 -u https://github.com/LineageOS/android.git -b lineage-18.1 -g default,-darwin,-mips
           fi
           repo sync -c --no-tags --no-clone-bundle --optimized-fetch --prune --force-sync -j"$(nproc)"
+          # Pull Git LFS blob ONLY for x86 SystemWebView APK (skips arm/arm64/x86_64 to save ~500 MB)
+          WEBVIEW_DIR="$LINEAGE_DIR/external/chromium-webview/prebuilt/x86"
+          git -C "$WEBVIEW_DIR" lfs install --local
+          LFS_REMOTE="$(git -C "$WEBVIEW_DIR" remote | head -n 1)"
+          git -C "$WEBVIEW_DIR" lfs pull "$LFS_REMOTE"
+          python3 -c "import zipfile; z = zipfile.ZipFile('$WEBVIEW_DIR/webview.apk'); assert len(z.namelist()) > 10; print('webview.apk LFS OK:', len(z.namelist()), 'entries')"
+          ls -lh "$WEBVIEW_DIR/webview.apk"
           df -h
 
       - name: Overlay ASUS Zenfone 5 (T00F/T00J) trees & apply patches
@@ -198,6 +200,12 @@ jobs:
           # On ephemeral GitHub-hosted runners, reclaim ~16+ GB before compiling
           if [ "${RUNNER_ENVIRONMENT:-}" != "self-hosted" ]; then
             rm -rf "$LINEAGE_DIR/.repo"
+            # Add a 4GB swapfile if >=74GB disk is free so Java/Soong RAM spikes cannot OOM
+            AVAIL_GB=$(df -BG "$LINEAGE_DIR" | awk 'NR==2 {gsub(/G/,"",$4); print $4}')
+            if [ "${AVAIL_GB:-0}" -ge 74 ]; then
+              sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile || true
+            fi
+            free -h
             df -h
           fi
 
