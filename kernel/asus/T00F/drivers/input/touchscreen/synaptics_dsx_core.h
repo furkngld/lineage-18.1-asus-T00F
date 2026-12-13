@@ -244,6 +244,7 @@ struct synaptics_rmi4_data {
 	struct regulator *regulator;
 	struct mutex rmi4_reset_mutex;
 	struct mutex rmi4_io_ctrl_mutex;
+	struct mutex dtp_mutex;
 #ifdef CONFIG_HAS_EARLYSUSPEND
 	struct early_suspend early_suspend;
 #endif
@@ -281,6 +282,8 @@ struct synaptics_rmi4_data {
 	bool staying_awake;
 	bool suspended;
 	bool irq_wake_enabled;
+	bool screen_off;
+	bool pm_dtp_forced;
 	int (*irq_enable)(struct synaptics_rmi4_data *rmi4_data, bool enable);
 	int (*reset_device)(struct synaptics_rmi4_data *rmi4_data);
 	struct switch_dev touch_sdev;

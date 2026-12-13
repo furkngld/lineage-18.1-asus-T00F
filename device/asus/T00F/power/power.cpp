@@ -265,6 +265,17 @@ static void power_set_interactive(struct power_module *, int on)
     apply_power_profile();
     pthread_mutex_unlock(&profile_lock);
 
+    if (on) {
+        /*
+         * Android 11 SystemSuspend (useSuspendCounter = true) only writes "mem"
+         * to /sys/power/state and never writes "on". Kernel earlysuspend.c
+         * keeps try_to_suspend() running in a 0.5s loop until PM_SUSPEND_ON
+         * is restored, which calls pm_suspend()/psb_runtime_suspend (-EBUSY)
+         * and puts Synaptics touch into LPWG while the screen is awake.
+         */
+        sysfs_write("/sys/power/state", "on");
+    }
+
     sysfs_write("/sys/bus/i2c/devices/i2c-0/0-0020/input/input1/screen_interactive",
                 on ? "1" : "0");
     /* Trigger Intel Clovertrail psb_powermgmt OSPM early_suspend/late_resume for S0i3 */

@@ -104,6 +104,10 @@ static int synaptics_rmi4_f12_set_enables(struct synaptics_rmi4_data *rmi4_data,
 static int synaptics_rmi4_free_fingers(struct synaptics_rmi4_data *rmi4_data);
 static int synaptics_rmi4_reinit_device(struct synaptics_rmi4_data *rmi4_data);
 static int synaptics_rmi4_reset_device(struct synaptics_rmi4_data *rmi4_data);
+static void synaptics_rmi4_sensor_report(struct synaptics_rmi4_data *rmi4_data);
+static int synaptics_rmi4_irq_enable(struct synaptics_rmi4_data *rmi4_data,
+		bool enable);
+static void synaptics_rmi4_sensor_wake(struct synaptics_rmi4_data *rmi4_data);
 
 #ifdef CONFIG_HAS_EARLYSUSPEND
 static ssize_t synaptics_rmi4_full_pm_cycle_show(struct device *dev,
@@ -980,49 +984,82 @@ static ssize_t synaptics_rmi4_dclick_mode_store(struct device *dev,
 static void synaptics_rmi4_set_irq_wake(struct synaptics_rmi4_data *rmi4_data,
 		bool enable);
 
-static void synaptics_rmi4_set_dtp_state(struct synaptics_rmi4_data *rmi4_data,
-		bool enter_dtp)
+static void synaptics_rmi4_apply_ctrl20_dtp(
+		struct synaptics_rmi4_data *rmi4_data, bool enable_dtp)
 {
 	int retval;
-	bool was_suspended = rmi4_data->suspended;
 	struct synaptics_rmi4_f12_ctrl_20 ctrl_20;
 
-	wake_lock(&rmi4_data->wake_lock);
+	if (!rmi4_data->f12_ctrl20_base_addr)
+		return;
 
-	if (enter_dtp) {
-		rmi4_data->suspended = true;
-		retval = synaptics_rmi4_reg_read(rmi4_data,
-				rmi4_data->f12_ctrl20_base_addr,
-				ctrl_20.data,
-				sizeof(ctrl_20.data));
-		if (retval >= 0) {
+	retval = synaptics_rmi4_reg_read(rmi4_data,
+			rmi4_data->f12_ctrl20_base_addr,
+			ctrl_20.data,
+			sizeof(ctrl_20.data));
+	if (retval < 0)
+		return;
+
+	if (enable_dtp) {
+		if (!(ctrl_20.report_flags & 0x02)) {
 			ctrl_20.report_flags |= 0x02;
 			synaptics_rmi4_reg_write(rmi4_data,
 					rmi4_data->f12_ctrl20_base_addr,
 					ctrl_20.data,
 					sizeof(ctrl_20.data));
 		}
+	} else if (ctrl_20.report_flags & 0x02) {
+		ctrl_20.report_flags &= 0xFD;
+		synaptics_rmi4_reg_write(rmi4_data,
+				rmi4_data->f12_ctrl20_base_addr,
+				ctrl_20.data,
+				sizeof(ctrl_20.data));
+	}
+}
+
+/* Drain latched low ATTN after exiting LPWG so falling-edge IRQ cannot stall */
+static void synaptics_rmi4_drain_attn(struct synaptics_rmi4_data *rmi4_data)
+{
+	const struct synaptics_dsx_board_data *bdata =
+			rmi4_data->hw_if->board_data;
+	int tries = 0;
+
+	if (!rmi4_data->irq_enabled || bdata->irq_gpio < 0)
+		return;
+
+	while (gpio_get_value(bdata->irq_gpio) == 0 && tries++ < 4) {
+		disable_irq(rmi4_data->irq);
+		synaptics_rmi4_sensor_report(rmi4_data);
+		enable_irq(rmi4_data->irq);
+	}
+}
+
+static void synaptics_rmi4_set_dtp_state_locked(
+		struct synaptics_rmi4_data *rmi4_data, bool enter_dtp)
+{
+	bool was_suspended = rmi4_data->suspended;
+
+	if (enter_dtp) {
+		if (rmi4_data->sensor_sleep) {
+			synaptics_rmi4_sensor_wake(rmi4_data);
+			synaptics_rmi4_irq_enable(rmi4_data, true);
+		}
+		rmi4_data->suspended = true;
+		synaptics_rmi4_apply_ctrl20_dtp(rmi4_data, true);
 		synaptics_rmi4_free_fingers(rmi4_data);
 		synaptics_rmi4_set_irq_wake(rmi4_data, true);
 	} else {
 		rmi4_data->suspended = false;
-		retval = synaptics_rmi4_reg_read(rmi4_data,
-				rmi4_data->f12_ctrl20_base_addr,
-				ctrl_20.data,
-				sizeof(ctrl_20.data));
-		if (retval >= 0 && (ctrl_20.report_flags & 0x02)) {
-			ctrl_20.report_flags &= 0xFD;
-			synaptics_rmi4_reg_write(rmi4_data,
-					rmi4_data->f12_ctrl20_base_addr,
-					ctrl_20.data,
-					sizeof(ctrl_20.data));
+		rmi4_data->pm_dtp_forced = false;
+		if (rmi4_data->sensor_sleep) {
+			synaptics_rmi4_sensor_wake(rmi4_data);
+			synaptics_rmi4_irq_enable(rmi4_data, true);
 		}
+		synaptics_rmi4_apply_ctrl20_dtp(rmi4_data, false);
 		if (was_suspended)
 			synaptics_rmi4_free_fingers(rmi4_data);
 		synaptics_rmi4_set_irq_wake(rmi4_data, false);
 	}
-
-	wake_unlock(&rmi4_data->wake_lock);
 }
 
 static ssize_t synaptics_rmi4_screen_interactive_show(struct device *dev,
@@ -1038,20 +1075,30 @@ static ssize_t synaptics_rmi4_screen_interactive_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
 {
 	unsigned int interactive;
+	bool need_drain = false;
 	struct synaptics_rmi4_data *rmi4_data = dev_get_drvdata(dev);
 
 	if (sscanf(buf, "%u", &interactive) != 1)
 		return -EINVAL;
 
+	mutex_lock(&rmi4_data->dtp_mutex);
 	if (interactive == 0) {
-		if (rmi4_data->dclick_mode == 1 && !rmi4_data->suspended) {
-			synaptics_rmi4_set_dtp_state(rmi4_data, true);
-		}
+		rmi4_data->screen_off = true;
+		rmi4_data->pm_dtp_forced = false;
+		if (rmi4_data->dclick_mode == 1)
+			synaptics_rmi4_set_dtp_state_locked(rmi4_data, true);
 	} else {
-		if (rmi4_data->suspended || rmi4_data->irq_wake_enabled) {
-			synaptics_rmi4_set_dtp_state(rmi4_data, false);
-		}
+		rmi4_data->screen_off = false;
+		rmi4_data->pm_dtp_forced = false;
+		need_drain = rmi4_data->suspended ||
+				rmi4_data->irq_wake_enabled ||
+				rmi4_data->sensor_sleep;
+		synaptics_rmi4_set_dtp_state_locked(rmi4_data, false);
 	}
+	mutex_unlock(&rmi4_data->dtp_mutex);
+
+	if (need_drain)
+		synaptics_rmi4_drain_attn(rmi4_data);
 
 	return count;
 }
@@ -1250,14 +1297,17 @@ static int synaptics_rmi4_f12_abs_report(struct synaptics_rmi4_data *rmi4_data,
 
 //<ASUS_DTP+>
 #ifdef ASUS_TOUCH_DTP_WAKEUP
+	mutex_lock(&rmi4_data->dtp_mutex);
 	if (rmi4_data->suspended) {
 		if (rmi4_data->dclick_mode == 1 && touch_proximity_at_phone == 0) {
 			retval = synaptics_rmi4_reg_read(rmi4_data,
 					data_addr + extra_data->data4_offset,
 					extra_data->data4_data,
 					extra_data->data4_size);
-			if (retval < 0)
+			if (retval < 0) {
+				mutex_unlock(&rmi4_data->dtp_mutex);
 				return 0;
+			}
 
 			dev_dbg(rmi4_data->pdev->dev.parent, "%s: in suspend, data4_data[0]:%d\n", __func__, extra_data->data4_data[0]);
 
@@ -1266,8 +1316,10 @@ static int synaptics_rmi4_f12_abs_report(struct synaptics_rmi4_data *rmi4_data,
 						rmi4_data->f12_ctrl20_base_addr,
 						ctrl_20.data,
 						sizeof(ctrl_20.data));
-				if (retval < 0)
+				if (retval < 0) {
+					mutex_unlock(&rmi4_data->dtp_mutex);
 					return 0;
+				}
 
 				dev_dbg(rmi4_data->pdev->dev.parent, "%s: ctrl_20.report_flags:%d\n", __func__, ctrl_20.report_flags);
 
@@ -1277,15 +1329,21 @@ static int synaptics_rmi4_f12_abs_report(struct synaptics_rmi4_data *rmi4_data,
 						rmi4_data->f12_ctrl20_base_addr,
 						&ctrl_20.data,
 						sizeof(ctrl_20.data));
-				if (retval < 0)
+				if (retval < 0) {
+					mutex_unlock(&rmi4_data->dtp_mutex);
 					return 0;
+				}
 
 				synaptics_rmi4_free_fingers(rmi4_data);
+				synaptics_rmi4_set_irq_wake(rmi4_data, false);
 
 				printk("[Synaptics] Wakeup by double tap\n");
 
 				rmi4_data->suspended = false;
+				rmi4_data->screen_off = false;
+				rmi4_data->pm_dtp_forced = false;
 				wake_lock_timeout(&rmi4_data->wake_lock, HZ * 2);
+				mutex_unlock(&rmi4_data->dtp_mutex);
 
 				input_report_key(rmi4_data->input_dev, KEY_WAKEUP, 1);
 				input_report_key(rmi4_data->input_dev, KEY_WAKEUP, 0);
@@ -1294,8 +1352,10 @@ static int synaptics_rmi4_f12_abs_report(struct synaptics_rmi4_data *rmi4_data,
 			}
 		}
 		/* In suspend, any touch event that is not a completed wakeup gesture is dropped */
+		mutex_unlock(&rmi4_data->dtp_mutex);
 		return 0;
 	}
+	mutex_unlock(&rmi4_data->dtp_mutex);
 #endif
 //<ASUS_DTP->
 
@@ -3067,6 +3127,11 @@ static int synaptics_rmi4_reinit_device(struct synaptics_rmi4_data *rmi4_data)
 
 	synaptics_rmi4_set_configured(rmi4_data);
 
+	mutex_lock(&(rmi4_data->dtp_mutex));
+	synaptics_rmi4_apply_ctrl20_dtp(rmi4_data,
+			rmi4_data->suspended && rmi4_data->dclick_mode == 1);
+	mutex_unlock(&(rmi4_data->dtp_mutex));
+
 	retval = 0;
 
 exit:
@@ -3518,12 +3583,15 @@ static int synaptics_rmi4_probe(struct platform_device *pdev)
 	rmi4_data->irq_enabled = false;
 	rmi4_data->fingers_on_2d = false;
 	rmi4_data->suspended = false;
+	rmi4_data->screen_off = false;
+	rmi4_data->pm_dtp_forced = false;
 
 	rmi4_data->irq_enable = synaptics_rmi4_irq_enable;
 	rmi4_data->reset_device = synaptics_rmi4_reset_device;
 
 	mutex_init(&(rmi4_data->rmi4_io_ctrl_mutex));
 	mutex_init(&(rmi4_data->rmi4_reset_mutex));
+	mutex_init(&(rmi4_data->dtp_mutex));
 
 	platform_set_drvdata(pdev, rmi4_data);
 
@@ -3919,36 +3987,17 @@ static void synaptics_rmi4_early_suspend(struct early_suspend *h)
 
 //<ASUS_DTP+>
 #ifdef ASUS_TOUCH_DTP_WAKEUP
-	int retval;
-	struct synaptics_rmi4_f12_ctrl_20 ctrl_20;
-
-	rmi4_data->suspended = true;
+	mutex_lock(&rmi4_data->dtp_mutex);
+	rmi4_data->screen_off = true;
+	rmi4_data->pm_dtp_forced = false;
 
 	if (rmi4_data->dclick_mode == 1) {
-		wake_lock(&rmi4_data->wake_lock);		
-
-		retval = synaptics_rmi4_reg_read(rmi4_data,
-				rmi4_data->f12_ctrl20_base_addr,
-				ctrl_20.data,
-				sizeof(ctrl_20.data));
-
-		dev_dbg(rmi4_data->pdev->dev.parent, "%s: ctrl_20.report_flags:%d\n", __func__, ctrl_20.report_flags);	//Report Wakeup Gestures Only
-
-		ctrl_20.report_flags |= 0x02;
-
-		retval = synaptics_rmi4_reg_write(rmi4_data,
-				rmi4_data->f12_ctrl20_base_addr,
-				&ctrl_20.data,
-				sizeof(ctrl_20.data));
-
-		synaptics_rmi4_free_fingers(rmi4_data);
-
-		synaptics_rmi4_set_irq_wake(rmi4_data, true);
-
-		wake_unlock(&rmi4_data->wake_lock);
-
+		synaptics_rmi4_set_dtp_state_locked(rmi4_data, true);
+		mutex_unlock(&rmi4_data->dtp_mutex);
 		return;
-	} else {
+	}
+	rmi4_data->suspended = true;
+	mutex_unlock(&rmi4_data->dtp_mutex);
 #endif
 //<ASUS_DTP->
 
@@ -3983,12 +4032,6 @@ static void synaptics_rmi4_early_suspend(struct early_suspend *h)
 		synaptics_rmi4_suspend(&(rmi4_data->input_dev->dev));
 
 	return;
-
-//<ASUS_DTP+>
-#ifdef ASUS_TOUCH_DTP_WAKEUP
-	}
-#endif
-//<ASUS_DTP->
 }
 
  /**
@@ -4003,62 +4046,33 @@ static void synaptics_rmi4_early_suspend(struct early_suspend *h)
 static void synaptics_rmi4_late_resume(struct early_suspend *h)
 {
 	int retval;
+	bool need_drain = false;
 	struct synaptics_rmi4_exp_fhandler *exp_fhandler;
 	struct synaptics_rmi4_data *rmi4_data =
 			container_of(h, struct synaptics_rmi4_data,
 			early_suspend);
-	unsigned char command = 0x02;
 
 //<ASUS_DTP+>
 #ifdef ASUS_TOUCH_DTP_WAKEUP
-	struct synaptics_rmi4_f12_ctrl_20 ctrl_20;
-
-	rmi4_data->suspended = false;
+	mutex_lock(&rmi4_data->dtp_mutex);
+	rmi4_data->screen_off = false;
+	rmi4_data->pm_dtp_forced = false;
+	need_drain = rmi4_data->suspended ||
+			rmi4_data->irq_wake_enabled ||
+			rmi4_data->sensor_sleep;
 
 	if (rmi4_data->dclick_mode == 1) {
-		wake_lock(&rmi4_data->wake_lock);
-
-		retval = synaptics_rmi4_reg_read(rmi4_data,
-				rmi4_data->f12_ctrl20_base_addr,
-				ctrl_20.data,
-				sizeof(ctrl_20.data));
-
-		dev_dbg(rmi4_data->pdev->dev.parent, "%s: ctrl_20.report_flags:%d\n", __func__, ctrl_20.report_flags);	//Report Wakeup Gestures Only
-
-		ctrl_20.report_flags &= 0xFD;
-
-		retval = synaptics_rmi4_reg_write(rmi4_data,
-				rmi4_data->f12_ctrl20_base_addr,
-				&ctrl_20.data,
-				sizeof(ctrl_20.data));
-
-		synaptics_rmi4_set_irq_wake(rmi4_data, false);
-
-		wake_unlock(&rmi4_data->wake_lock);
-
-		//ForceCal
-		retval = synaptics_rmi4_reg_write(rmi4_data,
-				F54_ANALOG_CMD00,
-				&command,
-				sizeof(command));
-
+		synaptics_rmi4_set_dtp_state_locked(rmi4_data, false);
+		mutex_unlock(&rmi4_data->dtp_mutex);
+		if (need_drain)
+			synaptics_rmi4_drain_attn(rmi4_data);
 		return;
-	} else {
+	}
 
-		retval = synaptics_rmi4_reg_read(rmi4_data,
-				rmi4_data->f12_ctrl20_base_addr,
-				ctrl_20.data,
-				sizeof(ctrl_20.data));
-
-		dev_dbg(rmi4_data->pdev->dev.parent, "%s: ctrl_20.report_flags:%d\n", __func__, ctrl_20.report_flags);	//Report Wakeup Gestures Only
-
-		ctrl_20.report_flags &= 0xFD;
-
-		retval = synaptics_rmi4_reg_write(rmi4_data,
-				rmi4_data->f12_ctrl20_base_addr,
-				&ctrl_20.data,
-				sizeof(ctrl_20.data));
-
+	rmi4_data->suspended = false;
+	synaptics_rmi4_apply_ctrl20_dtp(rmi4_data, false);
+	synaptics_rmi4_set_irq_wake(rmi4_data, false);
+	mutex_unlock(&rmi4_data->dtp_mutex);
 #endif
 //<ASUS_DTP->
 
@@ -4095,13 +4109,10 @@ static void synaptics_rmi4_late_resume(struct early_suspend *h)
 	}
 	mutex_unlock(&exp_data.mutex);
 
-	return;
+	if (need_drain)
+		synaptics_rmi4_drain_attn(rmi4_data);
 
-//<ASUS_DTP+>
-#ifdef ASUS_TOUCH_DTP_WAKEUP
-	}
-#endif
-//<ASUS_DTP->
+	return;
 }
 #endif
 
@@ -4122,9 +4133,7 @@ static int synaptics_rmi4_suspend(struct device *dev)
 
 //<ASUS_DTP+>
 #ifdef ASUS_TOUCH_DTP_WAKEUP
-	int retval;
-	struct synaptics_rmi4_f12_ctrl_20 ctrl_20;
-
+	mutex_lock(&rmi4_data->dtp_mutex);
 	if (rmi4_data->dclick_mode == 1) {
 		/*
 		 * Never acquire/release wake_lock inside dev_pm_ops.suspend():
@@ -4132,29 +4141,16 @@ static int synaptics_rmi4_suspend(struct device *dev)
 		 * deep sleep in a tight loop. If screen_interactive(0) already
 		 * entered LPWG and armed irq_wake, keep the chip untouched.
 		 */
-		if (rmi4_data->suspended && rmi4_data->irq_wake_enabled)
-			return 0;
-
-		rmi4_data->suspended = true;
-
-		retval = synaptics_rmi4_reg_read(rmi4_data,
-				rmi4_data->f12_ctrl20_base_addr,
-				ctrl_20.data,
-				sizeof(ctrl_20.data));
-		if (retval >= 0) {
-			ctrl_20.report_flags |= 0x02;
-			synaptics_rmi4_reg_write(rmi4_data,
-					rmi4_data->f12_ctrl20_base_addr,
-					ctrl_20.data,
-					sizeof(ctrl_20.data));
+		if (!(rmi4_data->suspended && rmi4_data->irq_wake_enabled)) {
+			rmi4_data->pm_dtp_forced = !rmi4_data->screen_off;
+			synaptics_rmi4_set_dtp_state_locked(rmi4_data, true);
 		}
-
-		synaptics_rmi4_free_fingers(rmi4_data);
-		synaptics_rmi4_set_irq_wake(rmi4_data, true);
-
+		mutex_unlock(&rmi4_data->dtp_mutex);
 		return 0;
-	} else {
+	}
+	rmi4_data->pm_dtp_forced = !rmi4_data->screen_off;
 	rmi4_data->suspended = true;
+	mutex_unlock(&rmi4_data->dtp_mutex);
 #endif
 //<ASUS_DTP->
 
@@ -4182,12 +4178,6 @@ static int synaptics_rmi4_suspend(struct device *dev)
 
 		/* artefvck : Revert button enabler on suspend */
 		synaptics_rmi4_0dbutton_update(rmi4_data, !rmi4_data->button_0d_enabled);
-
-//<ASUS_DTP+>
-#ifdef ASUS_TOUCH_DTP_WAKEUP
-	}
-#endif
-//<ASUS_DTP->
 }
 
  /**
@@ -4202,7 +4192,7 @@ static int synaptics_rmi4_suspend(struct device *dev)
  */
 static int synaptics_rmi4_resume(struct device *dev)
 {
-	int retval;
+	bool wake_needed = false;
 	struct synaptics_rmi4_exp_fhandler *exp_fhandler;
 	struct synaptics_rmi4_data *rmi4_data = dev_get_drvdata(dev);
 	const struct synaptics_dsx_board_data *bdata =
@@ -4210,30 +4200,32 @@ static int synaptics_rmi4_resume(struct device *dev)
 
 //<ASUS_DTP+>
 #ifdef ASUS_TOUCH_DTP_WAKEUP
+	mutex_lock(&rmi4_data->dtp_mutex);
 	if (rmi4_data->dclick_mode == 1) {
+		if (!rmi4_data->screen_off || rmi4_data->pm_dtp_forced) {
+			/*
+			 * Suspend aborted or resumed while display is awake:
+			 * restore active reporting immediately instead of leaving
+			 * touch trapped in LPWG wakeup-only mode.
+			 */
+			synaptics_rmi4_set_dtp_state_locked(rmi4_data, false);
+			mutex_unlock(&rmi4_data->dtp_mutex);
+			synaptics_rmi4_drain_attn(rmi4_data);
+			return 0;
+		}
 		/*
-		 * Keep suspended=true and LPWG report_flags (0x02) intact across
-		 * pm_resume until either f12_abs_report processes the wakeup gesture
-		 * or late_resume runs when the display actually turns on.
+		 * Screen is off and waiting for double-tap or power wakeup:
+		 * keep suspended=true and LPWG report_flags (0x02) intact.
 		 */
+		mutex_unlock(&rmi4_data->dtp_mutex);
 		return 0;
-	} else {
-		rmi4_data->suspended = false;
-/*
-		retval = synaptics_rmi4_reg_read(rmi4_data,
-				rmi4_data->f12_ctrl20_base_addr,
-				ctrl_20.data,
-				sizeof(ctrl_20.data));
-
-		dev_dbg(rmi4_data->pdev->dev.parent, "%s: ctrl_20.report_flags:%d\n", __func__, ctrl_20.report_flags);	//Report Wakeup Gestures Only
-
-		ctrl_20.report_flags &= 0xFD;
-
-		retval = synaptics_rmi4_reg_write(rmi4_data,
-				rmi4_data->f12_ctrl20_base_addr,
-				&ctrl_20.data,
-				sizeof(ctrl_20.data));
-*/
+	}
+	wake_needed = !rmi4_data->screen_off || rmi4_data->pm_dtp_forced;
+	rmi4_data->suspended = false;
+	rmi4_data->pm_dtp_forced = false;
+	synaptics_rmi4_apply_ctrl20_dtp(rmi4_data, false);
+	synaptics_rmi4_set_irq_wake(rmi4_data, false);
+	mutex_unlock(&rmi4_data->dtp_mutex);
 #endif
 //<ASUS_DTP->
 
@@ -4246,15 +4238,11 @@ static int synaptics_rmi4_resume(struct device *dev)
 		rmi4_data->current_page = MASK_8BIT;
 	}
 
-	//synaptics_rmi4_sensor_wake(rmi4_data);
-	//synaptics_rmi4_irq_enable(rmi4_data, true);
-	//retval = synaptics_rmi4_reinit_device(rmi4_data);
-	//if (retval < 0) {
-	//	dev_err(rmi4_data->pdev->dev.parent,
-	//			"%s: Failed to reinit device\n",
-	//			__func__);
-	//	return retval;
-	//}
+	if (wake_needed && rmi4_data->sensor_sleep) {
+		synaptics_rmi4_sensor_wake(rmi4_data);
+		synaptics_rmi4_irq_enable(rmi4_data, true);
+		synaptics_rmi4_drain_attn(rmi4_data);
+	}
 
 	mutex_lock(&exp_data.mutex);
 	if (!list_empty(&exp_data.list)) {
@@ -4268,12 +4256,6 @@ static int synaptics_rmi4_resume(struct device *dev)
 		synaptics_rmi4_0dbutton_update(rmi4_data, !rmi4_data->button_0d_enabled);
 
 	return 0;
-
-//<ASUS_DTP+>
-#ifdef ASUS_TOUCH_DTP_WAKEUP
-	}
-#endif
-//<ASUS_DTP->
 }
 
 static const struct dev_pm_ops synaptics_rmi4_dev_pm_ops = {
