@@ -201,7 +201,7 @@ index 1c4fe551a..a489f94cc 100644
          },
      },
 diff --git a/linker/linker.cpp b/linker/linker.cpp
-index c87118b9f..876421013 100644
+index c87118b9f..bd110db73 100644
 --- a/linker/linker.cpp
 +++ b/linker/linker.cpp
 @@ -669,21 +669,10 @@ void parse_LD_SHIM_LIBS(const char* path) {
@@ -230,7 +230,32 @@ index c87118b9f..876421013 100644
      }
    }
    reset_g_active_shim_libs();
-@@ -3329,7 +3318,7 @@ bool soinfo::link_image(const SymbolLookupList& lookup_list, soinfo* local_group
+@@ -2052,9 +2041,10 @@ void increment_dso_handle_reference_counter(void* dso_handle) {
+       ProtectedDataGuard guard;
+       si->increment_ref_count();
+     } else {
+-      async_safe_fatal(
+-          "increment_dso_handle_reference_counter: Couldn't find soinfo by dso_handle=%p",
+-          dso_handle);
++      // Houdini-translated ARMv7 libraries live in libhoudini's ARM linker
++      // rather than bionic's x86 solist and are never unloaded; ignore unknown
++      // dso_handles instead of fatally aborting on C++ thread_local dtors.
++      return;
+     }
+     g_dso_handle_counters[dso_handle] = 1U;
+   }
+@@ -2066,7 +2056,9 @@ void decrement_dso_handle_reference_counter(void* dso_handle) {
+   }
+ 
+   auto it = g_dso_handle_counters.find(dso_handle);
+-  CHECK(it != g_dso_handle_counters.end());
++  if (it == g_dso_handle_counters.end()) {
++    return;
++  }
+   CHECK(it->second != 0);
+ 
+   if (--it->second == 0) {
+@@ -3329,7 +3321,7 @@ bool soinfo::link_image(const SymbolLookupList& lookup_list, soinfo* local_group
    if (has_text_relocations) {
      // Fail if app is targeting M or above.
      int app_target_api_level = get_application_target_sdk_version();

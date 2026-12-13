@@ -1,5 +1,5 @@
 diff --git a/libnativebridge/native_bridge.cc b/libnativebridge/native_bridge.cc
-index b24d14ade2..2ed01112d5 100644
+index b24d14ade2..42c7cfd88e 100644
 --- a/libnativebridge/native_bridge.cc
 +++ b/libnativebridge/native_bridge.cc
 @@ -19,6 +19,7 @@
@@ -10,7 +10,7 @@ index b24d14ade2..2ed01112d5 100644
  #include <errno.h>
  #include <fcntl.h>
  #include <stdio.h>
-@@ -26,7 +27,13 @@
+@@ -26,7 +27,14 @@
  #include <sys/stat.h>
  #include <unistd.h>
  
@@ -19,12 +19,13 @@ index b24d14ade2..2ed01112d5 100644
 +#include <memory>
 +#include <mutex>
 +#include <string>
++#include <unordered_map>
 +#include <unordered_set>
 +#include <vector>
  
  #include <android-base/macros.h>
  #include <log/log.h>
-@@ -120,6 +127,7 @@ static const NativeBridgeRuntimeCallbacks* runtime_callbacks = nullptr;
+@@ -120,6 +128,7 @@ static const NativeBridgeRuntimeCallbacks* runtime_callbacks = nullptr;
  
  // The app's code cache directory.
  static char* app_code_cache_dir = nullptr;
@@ -32,7 +33,7 @@ index b24d14ade2..2ed01112d5 100644
  
  // Code cache directory (relative to the application private directory)
  // Ideally we'd like to call into framework to retrieve this name. However that's considered an
-@@ -200,6 +208,894 @@ static void CloseNativeBridge(bool with_error) {
+@@ -200,6 +209,1126 @@ static void CloseNativeBridge(bool with_error) {
    ReleaseAppCodeCacheDir();
  }
  
@@ -66,6 +67,8 @@ index b24d14ade2..2ed01112d5 100644
 +static std::mutex g_v2_ns_mutex;
 +static std::vector<std::unique_ptr<V2BridgeNamespace>> g_v2_namespaces;
 +static std::vector<std::string> g_v2_anon_paths;
++static std::vector<std::string> g_v2_dynamic_dirs;
++static std::unordered_map<std::string, std::string> g_v2_loaded_sonames;
 +static V2BridgeNamespace g_v2_system_ns = {
 +    "default",
 +    {"/system/lib/arm", "/vendor/lib/arm"},
@@ -376,6 +379,216 @@ index b24d14ade2..2ed01112d5 100644
 +  }
 +}
 +
++static bool NeedsLibcVersionPatch(const std::string& elf_path) {
++  int fd = TEMP_FAILURE_RETRY(open(elf_path.c_str(), O_RDONLY | O_CLOEXEC));
++  if (fd < 0) {
++    return false;
++  }
++  struct ScopedFd {
++    int fd;
++    explicit ScopedFd(int f) : fd(f) {}
++    ~ScopedFd() {
++      if (fd >= 0) close(fd);
++    }
++  } fd_guard(fd);
++
++  struct stat st;
++  if (fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(Elf32_Ehdr))) {
++    return false;
++  }
++  Elf32_Ehdr ehdr;
++  if (!PreadAll(fd, &ehdr, sizeof(ehdr), 0) ||
++      memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
++      ehdr.e_ident[EI_CLASS] != ELFCLASS32 ||
++      ehdr.e_machine != EM_ARM ||
++      ehdr.e_phnum == 0 || ehdr.e_phnum > 64 ||
++      ehdr.e_phentsize != sizeof(Elf32_Phdr)) {
++    return false;
++  }
++
++  std::vector<Elf32_Phdr> phdrs(ehdr.e_phnum);
++  if (!PreadAll(fd, phdrs.data(), phdrs.size() * sizeof(Elf32_Phdr),
++                static_cast<off_t>(ehdr.e_phoff))) {
++    return false;
++  }
++  auto vaddr_to_off = [&](uint32_t vaddr, off_t* out_off) -> bool {
++    for (const Elf32_Phdr& ph : phdrs) {
++      if (ph.p_type == PT_LOAD && vaddr >= ph.p_vaddr && vaddr < ph.p_vaddr + ph.p_filesz) {
++        *out_off = static_cast<off_t>(ph.p_offset + (vaddr - ph.p_vaddr));
++        return true;
++      }
++    }
++    return false;
++  };
++
++  off_t dyn_off = 0;
++  size_t dyn_size = 0;
++  for (const Elf32_Phdr& ph : phdrs) {
++    if (ph.p_type == PT_DYNAMIC) {
++      dyn_off = static_cast<off_t>(ph.p_offset);
++      dyn_size = ph.p_filesz;
++      break;
++    }
++  }
++  if (dyn_size == 0 || dyn_size > 1024u * 1024u) {
++    return false;
++  }
++  std::vector<Elf32_Dyn> dyns(dyn_size / sizeof(Elf32_Dyn));
++  if (!PreadAll(fd, dyns.data(), dyns.size() * sizeof(Elf32_Dyn), dyn_off)) {
++    return false;
++  }
++  uint32_t strtab_vaddr = 0, strsz = 0, verneed_vaddr = 0, verneed_num = 0;
++  for (const Elf32_Dyn& d : dyns) {
++    if (d.d_tag == DT_NULL) break;
++    if (d.d_tag == DT_STRTAB) strtab_vaddr = d.d_un.d_ptr;
++    else if (d.d_tag == DT_STRSZ) strsz = d.d_un.d_val;
++    else if (d.d_tag == DT_VERNEED) verneed_vaddr = d.d_un.d_ptr;
++    else if (d.d_tag == DT_VERNEEDNUM) verneed_num = d.d_un.d_val;
++  }
++  if (strtab_vaddr == 0 || strsz == 0 || strsz > 4u * 1024u * 1024u ||
++      verneed_vaddr == 0 || verneed_num == 0 || verneed_num > 64) {
++    return false;
++  }
++  off_t strtab_off = 0, verneed_off = 0;
++  if (!vaddr_to_off(strtab_vaddr, &strtab_off) ||
++      !vaddr_to_off(verneed_vaddr, &verneed_off) ||
++      strtab_off + static_cast<off_t>(strsz) > st.st_size) {
++    return false;
++  }
++  std::string strtab(strsz, '\0');
++  if (!PreadAll(fd, &strtab[0], strsz, strtab_off)) {
++    return false;
++  }
++  off_t cur_vn = verneed_off;
++  for (uint32_t i = 0; i < verneed_num; ++i) {
++    Elf32_Verneed vn;
++    if (!PreadAll(fd, &vn, sizeof(vn), cur_vn)) return false;
++    off_t cur_aux = cur_vn + static_cast<off_t>(vn.vn_aux);
++    for (uint16_t j = 0; j < vn.vn_cnt; ++j) {
++      Elf32_Vernaux vna;
++      if (!PreadAll(fd, &vna, sizeof(vna), cur_aux)) return false;
++      if (vna.vna_name < strsz) {
++        const char* vname = strtab.c_str() + vna.vna_name;
++        if (strncmp(vname, "LIBC_", 5) == 0 && strcmp(vname, "LIBC_PRIVATE") != 0) {
++          return true;
++        }
++      }
++      if (vna.vna_next == 0) break;
++      cur_aux += static_cast<off_t>(vna.vna_next);
++    }
++    if (vn.vn_next == 0) break;
++    cur_vn += static_cast<off_t>(vn.vn_next);
++  }
++  return false;
++}
++
++static std::string PrepareArmElfForHoudini(const std::string& elf_path) {
++  if (elf_path.empty() || elf_path[0] != '/' ||
++      elf_path.compare(0, 8, "/system/") == 0 ||
++      elf_path.compare(0, 8, "/vendor/") == 0) {
++    return elf_path;
++  }
++  if (!NeedsLibcVersionPatch(elf_path)) {
++    return elf_path;
++  }
++  struct stat src_st;
++  if (stat(elf_path.c_str(), &src_st) != 0 || src_st.st_size <= 0) {
++    return elf_path;
++  }
++  std::string base_dir = GetExtractBaseDir();
++  if (!EnsureDirExists(base_dir)) {
++    return elf_path;
++  }
++  std::string patch_dir = base_dir + "/patched_" + HexHash64(DirnameOf(elf_path));
++  if (!EnsureDirExists(patch_dir)) {
++    return elf_path;
++  }
++  std::string dst_path = patch_dir + "/" + BasenameOf(elf_path);
++  struct stat dst_st;
++  if (stat(dst_path.c_str(), &dst_st) == 0 &&
++      dst_st.st_size == src_st.st_size &&
++      dst_st.st_mtime >= src_st.st_mtime) {
++    return dst_path;
++  }
++  int in_fd = TEMP_FAILURE_RETRY(open(elf_path.c_str(), O_RDONLY | O_CLOEXEC));
++  if (in_fd < 0) {
++    return elf_path;
++  }
++  std::string tmp_path = dst_path + ".tmp." + std::to_string(getpid());
++  int out_fd = TEMP_FAILURE_RETRY(
++      open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0700));
++  if (out_fd < 0) {
++    close(in_fd);
++    return elf_path;
++  }
++  std::vector<uint8_t> buf(65536);
++  bool ok = true;
++  for (;;) {
++    ssize_t r = TEMP_FAILURE_RETRY(read(in_fd, buf.data(), buf.size()));
++    if (r == 0) break;
++    if (r < 0) {
++      ok = false;
++      break;
++    }
++    size_t written = 0;
++    while (written < static_cast<size_t>(r)) {
++      ssize_t w = TEMP_FAILURE_RETRY(write(out_fd, buf.data() + written,
++                                           static_cast<size_t>(r) - written));
++      if (w <= 0) {
++        ok = false;
++        break;
++      }
++      written += static_cast<size_t>(w);
++    }
++    if (!ok) break;
++  }
++  close(in_fd);
++  close(out_fd);
++  if (ok) {
++    PatchArmElfLibcVersions(tmp_path);
++  }
++  if (!ok || chmod(tmp_path.c_str(), 0700) != 0 ||
++      rename(tmp_path.c_str(), dst_path.c_str()) != 0) {
++    unlink(tmp_path.c_str());
++    return elf_path;
++  }
++  return dst_path;
++}
++
++static void RecordDynamicLibraryPath(const std::string& path) {
++  if (path.empty() || path[0] != '/' ||
++      path.compare(0, 8, "/system/") == 0 ||
++      path.compare(0, 8, "/vendor/") == 0) {
++    return;
++  }
++  std::string base = BasenameOf(path);
++  std::string dir = DirnameOf(path);
++  std::lock_guard<std::mutex> lock(g_v2_ns_mutex);
++  if (!base.empty()) {
++    g_v2_loaded_sonames[base] = path;
++  }
++  if (!dir.empty()) {
++    bool exists = false;
++    for (const std::string& d : g_v2_dynamic_dirs) {
++      if (d == dir) {
++        exists = true;
++        break;
++      }
++    }
++    if (!exists) {
++      g_v2_dynamic_dirs.push_back(dir);
++    }
++  }
++}
++
++static int SanitizeHoudiniV2Flags(int flag) {
++  // Houdini 6.1.2 dlopen validates (flag & ~0x7) == 0; strip newer bionic bits
++  // such as RTLD_NODELETE (0x1000) and always enable RTLD_GLOBAL (0x2) so
++  // dynamically unpacked app libraries (e.g. files/esolib/) export symbols to
++  // dependent libraries loaded from other app directories.
++  return (flag & (RTLD_LAZY | RTLD_NOLOAD)) | RTLD_GLOBAL;
++}
++
 +// Extracts an uncompressed (STORED) native library referenced via "<apk>!/<inner>"
 +// into <app_code_cache_dir>/nb_libs/<apk_dir_hash>_v2/<soname> so Houdini v2 can open() it
 +// alongside sibling DT_NEEDED libraries from the same APK directory.
@@ -620,6 +833,19 @@ index b24d14ade2..2ed01112d5 100644
 +      return found;
 +    }
 +  }
++  auto loaded_it = g_v2_loaded_sonames.find(req);
++  if (loaded_it != g_v2_loaded_sonames.end() && access(loaded_it->second.c_str(), R_OK) == 0) {
++    if (out_source_spec != nullptr) {
++      *out_source_spec = loaded_it->second;
++    }
++    return loaded_it->second;
++  }
++  for (const std::string& dir : g_v2_dynamic_dirs) {
++    std::string found = TryCandidateInDir(dir, req, out_source_spec);
++    if (!found.empty()) {
++      return found;
++    }
++  }
 +  if (bridge_ns == nullptr) {
 +    for (const auto& ns_ptr : g_v2_namespaces) {
 +      for (const std::string& dir : ns_ptr->search_paths) {
@@ -786,8 +1012,11 @@ index b24d14ade2..2ed01112d5 100644
 +    }
 +    if (!dep_resolved.empty()) {
 +      PreloadLocalNeededLibs(dep_resolved, dep_source, bridge_ns, visited);
-+      if (g_v2_real.loadLibrary(dep_resolved.c_str(), RTLD_NOW | RTLD_GLOBAL) == nullptr) {
-+        ALOGW("Houdini v2 preload failed for %s", dep_resolved.c_str());
++      std::string dep_load_path = PrepareArmElfForHoudini(dep_resolved);
++      if (g_v2_real.loadLibrary(dep_load_path.c_str(), RTLD_NOW | RTLD_GLOBAL) == nullptr) {
++        ALOGW("Houdini v2 preload failed for %s", dep_load_path.c_str());
++      } else {
++        RecordDynamicLibraryPath(dep_load_path);
 +      }
 +    }
 +  }
@@ -900,10 +1129,14 @@ index b24d14ade2..2ed01112d5 100644
 +  visited.insert(BasenameOf(target_path));
 +  PreloadLocalNeededLibs(target_path, source_spec, bridge_ns, &visited);
 +
-+  void* loaded = g_v2_real.loadLibrary(target_path.c_str(), flag);
++  std::string load_path = PrepareArmElfForHoudini(target_path);
++  int v2_flag = SanitizeHoudiniV2Flags(flag);
++  void* loaded = g_v2_real.loadLibrary(load_path.c_str(), v2_flag);
 +  if (loaded == nullptr) {
-+    g_v2_last_error = "Houdini v2 failed to load library: " + target_path;
-+    ALOGW("%s", g_v2_last_error.c_str());
++    g_v2_last_error = "Houdini v2 failed to load library: " + load_path;
++    ALOGW("%s (raw_flag=0x%x v2_flag=0x%x)", g_v2_last_error.c_str(), flag, v2_flag);
++  } else {
++    RecordDynamicLibraryPath(load_path);
 +  }
 +  return loaded;
 +}
@@ -927,7 +1160,7 @@ index b24d14ade2..2ed01112d5 100644
  bool LoadNativeBridge(const char* nb_library_filename,
                        const NativeBridgeRuntimeCallbacks* runtime_cbs) {
    // We expect only one place that calls LoadNativeBridge: Runtime::Init. At that point we are not
-@@ -229,6 +1125,43 @@ bool LoadNativeBridge(const char* nb_library_filename,
+@@ -229,6 +1358,43 @@ bool LoadNativeBridge(const char* nb_library_filename,
          callbacks = reinterpret_cast<NativeBridgeCallbacks*>(dlsym(handle,
                                                                     kNativeBridgeInterfaceSymbol));
          if (callbacks != nullptr) {
@@ -971,7 +1204,7 @@ index b24d14ade2..2ed01112d5 100644
            if (isCompatibleWith(NAMESPACE_VERSION)) {
              // Store the handle for later.
              native_bridge_handle = handle;
-@@ -276,9 +1209,11 @@ bool PreInitializeNativeBridge(const char* app_data_dir_in, const char* instruct
+@@ -276,9 +1442,11 @@ bool PreInitializeNativeBridge(const char* app_data_dir_in, const char* instruct
      const size_t len = strlen(app_data_dir_in) + strlen(kCodeCacheDir) + 2;  // '\0' + '/'
      app_code_cache_dir = new char[len];
      snprintf(app_code_cache_dir, len, "%s/%s", app_data_dir_in, kCodeCacheDir);

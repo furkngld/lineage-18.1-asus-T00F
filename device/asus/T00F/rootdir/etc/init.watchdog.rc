@@ -1,6 +1,7 @@
 service watchdogd /system/bin/watchdogd 40 40
     class core
     oneshot
+    shutdown critical
     seclabel u:r:watchdogd:s0
 
 # Reset the watchdog counter once boot is completed

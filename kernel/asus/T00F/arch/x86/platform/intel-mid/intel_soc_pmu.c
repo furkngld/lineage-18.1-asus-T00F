@@ -2298,8 +2298,9 @@ void pmu_power_off(void)
 		}
 	}
 
-	/* Wait till PMU is ready, write S5_VALUE, then enter C6 via MWAIT so the
-	 * Clovertrail+ PMU actually triggers S5 (S5_VALUE 0x309D2601 requires C6).
+	/* Wait till PMU is ready, write S5_VALUE, then enter C6 via MWAIT(ECX=0)
+	 * just like mwait_play_dead() so Clovertrail+ PMU triggers S5 immediately
+	 * without pending masked interrupts aborting C6 entry.
 	 * Non-boot CPUs are already in C6 via disable_nonboot_cpus()->mwait_play_dead().
 	 * If PMU S5 does not cut power immediately, SCU watchdog (armed to 3s COLD_OFF
 	 * in pm_power_off_prepare) provides a guaranteed hardware power-off.
@@ -2315,11 +2316,12 @@ void pmu_power_off(void)
 		u32 hint = (mid_pmu_cxt && mid_pmu_cxt->s3_hint) ?
 			mid_pmu_cxt->s3_hint : C6_HINT;
 
+		wbinvd();
 		for (;;) {
+			clflush(&temp);
 			__monitor((void *)&temp, 0, 0);
-			smp_mb();
-			__mwait(hint, 1);
-			cpu_relax();
+			mb();
+			__mwait(hint, 0);
 		}
 	}
 }

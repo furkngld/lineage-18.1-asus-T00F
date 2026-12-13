@@ -3,5 +3,8 @@
 *.swp
 *~
 __pycache__/
+*.pyc
 .DS_Store
 out/
+device/asus/T00F/security/
+*.pk8

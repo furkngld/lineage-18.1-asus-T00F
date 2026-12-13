@@ -199,6 +199,9 @@ static void dump_softlock_debug(unsigned long data)
 	int i, reboot;
 	u64 system[NR_CPUS], num_jifs;
 
+	if (watchdog_device.shutdown_flag)
+		return;
+
 	num_jifs = jiffies - beattime;
 	for_each_possible_cpu(i) {
 		system[i] = kcpustat_cpu(i).cpustat[CPUTIME_SYSTEM] -
@@ -373,6 +376,13 @@ static irqreturn_t watchdog_timer_interrupt(int irq, void *dev_id)
 /* warning interrupt handler */
 static irqreturn_t watchdog_warning_interrupt(int irq, void *dev_id)
 {
+	if (watchdog_device.shutdown_flag &&
+	    watchdog_device.normal_wd_action == IPC_SET_SUB_COLDOFF) {
+		pr_warn("[SHTDWN] %s, ignoring warning IRQ during COLD_OFF\n",
+			__func__);
+		return IRQ_HANDLED;
+	}
+
 	pr_warn("[SHTDWN] %s, WATCHDOG TIMEOUT!\n", __func__);
 
 	/* Let's reset the platform after dumping some data */
@@ -1162,7 +1172,7 @@ static ssize_t reboot_ongoing_store(struct device *dev,
 		pr_err(PFX "%s: could not set timeouts\n", __func__);
 
 	/* restore reset type */
-	watchdog_set_reset_type(watchdog_device.reboot_wd_action);
+	ret = watchdog_set_reset_type(watchdog_device.reboot_wd_action);
 	if (ret) {
 		pr_err(PFX "%s: could not set reset type\n", __func__);
 		return -EINVAL;
@@ -1177,17 +1187,25 @@ static ssize_t shutdown_ongoing_store(struct device *dev,
 	int ret;
 
 	pr_debug(PFX "%s\n", __func__);
+
+	/* Prevent emergency_restart() if userspace shutdown kills watchdogd
+	 * before syscall(SYS_reboot, LINUX_REBOOT_CMD_POWER_OFF).
+	 */
+	reset_on_release = false;
+
 	/* reprogram timeouts. if error : continue */
 	ret = watchdog_set_appropriate_timeouts();
 	if (ret)
 		pr_err(PFX "%s: could not set timeouts\n", __func__);
 
-	/* restore reset type */
-	watchdog_set_reset_type(watchdog_device.shutdown_wd_action);
+	/* switch SCU watchdog expiry action to COLD_OFF */
+	ret = watchdog_set_reset_type(watchdog_device.shutdown_wd_action);
 	if (ret) {
 		pr_err(PFX "%s: could not set reset type\n", __func__);
 		return -EINVAL;
 	}
+
+	watchdog_keepalive();
 
 	return size;
 }

@@ -24,7 +24,7 @@ PRODUCT_RUNTIMES := runtime_libart_default
 ## Device identifier. This must come after all inclusions
 PRODUCT_NAME := lineage_T00F
 PRODUCT_BRAND := asus
-PRODUCT_MODEL := ASUS Zenfone
+PRODUCT_MODEL := ASUS Zenfone 5
 PRODUCT_MANUFACTURER := asus
 PRODUCT_DEVICE := T00F
 

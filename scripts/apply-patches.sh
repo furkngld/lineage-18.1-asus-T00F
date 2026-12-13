@@ -31,6 +31,7 @@ declare -A PATCH_MAP=(
     ["packages/apps/Gallery2"]="packages-apps-Gallery2.patch"
     ["packages/apps/Settings"]="packages-apps-Settings.patch"
     ["packages/apps/Snap"]="packages-apps-Snap.patch"
+    ["packages/modules/NetworkStack"]="packages-modules-NetworkStack.patch"
     ["system/core"]="system-core.patch"
     ["system/libhidl"]="system-libhidl.patch"
     ["system/libhwbinder"]="system-libhwbinder.patch"

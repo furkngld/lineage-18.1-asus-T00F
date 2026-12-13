@@ -80,7 +80,9 @@ static int RC_VERSION;
 
 //#ifdef CONFIG_A500CG
 static int PROJECT_ID;
+static int project_id;
 static int HARDWARE_ID;
+static int hardware_id;
 static int PCB_ID;
 static int TP_ID;
 static int LCD_ID;
@@ -107,7 +109,9 @@ static int __init sfi_parse_oemr(struct sfi_table_header *table)
 	sb = (struct sfi_table_oemr *)table;
 	pentry = (struct sfi_oemr_table_entry *)sb->pentry;
 	HARDWARE_ID = pentry->hardware_id;
+	hardware_id = HARDWARE_ID;
 	PROJECT_ID = pentry->project_id;
+	project_id = PROJECT_ID;
 	TP_ID = pentry->tp_id;
 	LCD_ID = pentry->lcd_id;
 	printk("Hardware ID = %x, Project ID = %x, TP ID = %x, LCD_ID = %x\n", HARDWARE_ID, PROJECT_ID, TP_ID, LCD_ID);
@@ -920,7 +924,6 @@ void *get_oem0_table(void)
 }
 
 //#ifdef CONFIG_A500CG
-static int project_id;
 module_param(project_id, int, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(PROJ_VERSION,
 		"PROJ_ID judgement");
@@ -938,7 +941,6 @@ int Read_PROJ_ID(void)
 }
 EXPORT_SYMBOL(Read_PROJ_ID);
 
-static int hardware_id;
 module_param(hardware_id, int, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(HW_VERSION,
 		"HW_ID judgement");

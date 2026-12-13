@@ -473,11 +473,17 @@ $(call inherit-product-if-exists, vendor/intel/houdini/houdini.mk)
 
 # Bluetooth HAL service for on-demand FM & BT
 PRODUCT_PACKAGES += \
-    android.hardware.bluetooth@1.0-service \
+    android.hardware.bluetooth@1.0-service
+
+ifneq ($(wildcard device/asus/T00F/sgx544-gpu-codec/Android.bp),)
+PRODUCT_PACKAGES += \
     sgx544_probe \
     sgx544_hybrid_codec
+endif
 
-# Custom release certificates
+# Custom release certificates (used locally when signing keys are present)
+ifneq ($(wildcard device/asus/T00F/security/releasekey.pk8),)
 PRODUCT_DEFAULT_DEV_CERTIFICATE := device/asus/T00F/security/releasekey
 PRODUCT_OTA_PUBLIC_KEYS := device/asus/T00F/security/releasekey.x509.pem
+endif
 

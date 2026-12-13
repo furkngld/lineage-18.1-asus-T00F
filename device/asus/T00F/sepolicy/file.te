@@ -48,4 +48,5 @@ type sysfs_wifi_writable, fs_type, sysfs_type;
 type sysfs_watchdog, fs_type, sysfs_type;
 type sysfs_sdis, fs_type, sysfs_type;
 type sysfs_mmc_queue, fs_type, sysfs_type;
+type sysfs_sfi, fs_type, sysfs_type;
 type proc_otp, fs_type, proc_type;
