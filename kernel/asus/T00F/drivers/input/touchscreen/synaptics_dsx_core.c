@@ -984,8 +984,8 @@ static void synaptics_rmi4_set_dtp_state(struct synaptics_rmi4_data *rmi4_data,
 		bool enter_dtp)
 {
 	int retval;
+	bool was_suspended = rmi4_data->suspended;
 	struct synaptics_rmi4_f12_ctrl_20 ctrl_20;
-	unsigned char command = 0x02;
 
 	wake_lock(&rmi4_data->wake_lock);
 
@@ -1010,20 +1010,16 @@ static void synaptics_rmi4_set_dtp_state(struct synaptics_rmi4_data *rmi4_data,
 				rmi4_data->f12_ctrl20_base_addr,
 				ctrl_20.data,
 				sizeof(ctrl_20.data));
-		if (retval >= 0) {
+		if (retval >= 0 && (ctrl_20.report_flags & 0x02)) {
 			ctrl_20.report_flags &= 0xFD;
 			synaptics_rmi4_reg_write(rmi4_data,
 					rmi4_data->f12_ctrl20_base_addr,
 					ctrl_20.data,
 					sizeof(ctrl_20.data));
 		}
+		if (was_suspended)
+			synaptics_rmi4_free_fingers(rmi4_data);
 		synaptics_rmi4_set_irq_wake(rmi4_data, false);
-		if (rmi4_data->dclick_mode == 1) {
-			synaptics_rmi4_reg_write(rmi4_data,
-					F54_ANALOG_CMD00,
-					&command,
-					sizeof(command));
-		}
 	}
 
 	wake_unlock(&rmi4_data->wake_lock);
@@ -4129,33 +4125,36 @@ static int synaptics_rmi4_suspend(struct device *dev)
 	int retval;
 	struct synaptics_rmi4_f12_ctrl_20 ctrl_20;
 
-	rmi4_data->suspended = true;
-
 	if (rmi4_data->dclick_mode == 1) {
-		wake_lock(&rmi4_data->wake_lock);
+		/*
+		 * Never acquire/release wake_lock inside dev_pm_ops.suspend():
+		 * doing so increments the wakeup event counter and aborts
+		 * deep sleep in a tight loop. If screen_interactive(0) already
+		 * entered LPWG and armed irq_wake, keep the chip untouched.
+		 */
+		if (rmi4_data->suspended && rmi4_data->irq_wake_enabled)
+			return 0;
+
+		rmi4_data->suspended = true;
 
 		retval = synaptics_rmi4_reg_read(rmi4_data,
 				rmi4_data->f12_ctrl20_base_addr,
 				ctrl_20.data,
 				sizeof(ctrl_20.data));
-
-		dev_info(rmi4_data->pdev->dev.parent, "%s: DTP suspend, ctrl_20.report_flags:%d\n", __func__, ctrl_20.report_flags);
-
-		ctrl_20.report_flags |= 0x02;
-
-		retval = synaptics_rmi4_reg_write(rmi4_data,
-				rmi4_data->f12_ctrl20_base_addr,
-				&ctrl_20.data,
-				sizeof(ctrl_20.data));
+		if (retval >= 0) {
+			ctrl_20.report_flags |= 0x02;
+			synaptics_rmi4_reg_write(rmi4_data,
+					rmi4_data->f12_ctrl20_base_addr,
+					ctrl_20.data,
+					sizeof(ctrl_20.data));
+		}
 
 		synaptics_rmi4_free_fingers(rmi4_data);
-
 		synaptics_rmi4_set_irq_wake(rmi4_data, true);
-
-		wake_unlock(&rmi4_data->wake_lock);
 
 		return 0;
 	} else {
+	rmi4_data->suspended = true;
 #endif
 //<ASUS_DTP->
 
