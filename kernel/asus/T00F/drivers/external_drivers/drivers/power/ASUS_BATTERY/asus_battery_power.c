@@ -401,7 +401,9 @@ static enum power_supply_property asus_battery_props[] = {
         POWER_SUPPLY_PROP_SERIAL_NUMBER,
         POWER_SUPPLY_PROP_CURRENT_AVG,
         POWER_SUPPLY_PROP_CHARGE_FULL,
+        POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
         POWER_SUPPLY_PROP_CHARGE_NOW,
+        POWER_SUPPLY_PROP_CHARGE_COUNTER,
 #if 0
         POWER_SUPPLY_PROP_BATTERY_ID,
         POWER_SUPPLY_PROP_FIRMWARE_VERSION,
@@ -1077,7 +1079,12 @@ static int asus_battery_get_property(struct power_supply *psy,
                 }
                 break;
         case POWER_SUPPLY_PROP_HEALTH:
-                val->intval = POWER_SUPPLY_HEALTH_GOOD;
+                if (tmp_batt_info.batt_temp >= 500)
+                        val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
+                else if (tmp_batt_info.batt_temp <= 0)
+                        val->intval = POWER_SUPPLY_HEALTH_COLD;
+                else
+                        val->intval = POWER_SUPPLY_HEALTH_GOOD;
                 break;
         case POWER_SUPPLY_PROP_PRESENT:
                 val->intval = tmp_batt_info.present;
@@ -1132,10 +1139,18 @@ static int asus_battery_get_property(struct power_supply *psy,
                 //BAT_DBG("TEMP = %d\n", tmp_batt_info.batt_temp);
                 break;
         case POWER_SUPPLY_PROP_CHARGE_FULL:
-                val->intval = tmp_batt_info.batt_fcc;
+                /* Linux/Android power_supply ABI expects microamp-hours (uAh) */
+                val->intval = tmp_batt_info.batt_fcc * 1000;
+                break;
+        case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+                /* T00F/T00J Zenfone 5 cell design capacity: 2110 mAh in uAh */
+                val->intval = (tmp_batt_info.batt_fcc > 2110 ?
+                               tmp_batt_info.batt_fcc : 2110) * 1000;
                 break;
         case POWER_SUPPLY_PROP_CHARGE_NOW:
-                val->intval = tmp_batt_info.batt_nac;
+        case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+                /* Remaining charge in uAh for Android BatteryManager/Health HAL */
+                val->intval = tmp_batt_info.batt_nac * 1000;
                 break;
         default:
                 return -EINVAL;
