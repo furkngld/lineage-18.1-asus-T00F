@@ -46,3 +46,15 @@ index 0a0ff5f12..f407b5f32 100644
        else:
          raise ValueError(
              "don't know how to write \"%s\" partitions" % p.fs_type)
+diff --git a/core/definitions.mk b/core/definitions.mk
+index 5d2f18a91..c91a44e20 100644
+--- a/core/definitions.mk
++++ b/core/definitions.mk
+@@ -1950,6 +1950,7 @@ $(call dump-words-to-file,$(PRIVATE_RES_FLAT),$(dir $@)aapt2-flat-list)
+ $(call dump-words-to-file,$(PRIVATE_OVERLAY_FLAT),$(dir $@)aapt2-flat-overlay-list)
+ $(hide) $(AAPT2) link -o $@ \
+   $(PRIVATE_AAPT_FLAGS) \
++  $(if $(filter --static-lib --proto-format --enable-sparse-encoding,$(PRIVATE_AAPT_FLAGS)),,--enable-sparse-encoding) \
+   $(if $(PRIVATE_STATIC_LIBRARY_EXTRA_PACKAGES),$$(cat $(PRIVATE_STATIC_LIBRARY_EXTRA_PACKAGES))) \
+   $(addprefix --manifest ,$(PRIVATE_ANDROID_MANIFEST)) \
+   $(addprefix -I ,$(PRIVATE_AAPT_INCLUDES)) \

@@ -114,7 +114,9 @@ def main() -> int:
     os.makedirs(os.path.dirname(os.path.abspath(dst_apk)), exist_ok=True)
 
     patched_flag = False
-    with zipfile.ZipFile(src_apk, "r") as zin, zipfile.ZipFile(tmp_apk, "w") as zout:
+    with zipfile.ZipFile(src_apk, "r") as zin, zipfile.ZipFile(
+        tmp_apk, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+    ) as zout:
         for item in zin.infolist():
             if item.filename.startswith("META-INF/"):
                 continue
@@ -123,7 +125,14 @@ def main() -> int:
                 data = patch_so(data)
                 patched_flag = True
             zi = zipfile.ZipInfo(item.filename, item.date_time)
-            zi.compress_type = item.compress_type
+            # Preserve STORED entries (libwebviewchromium.so requires page-aligned
+            # uncompressed mmap for extractNativeLibs=false, icudtl.dat/*.pak use
+            # AssetManager.openFd(), resources.arsc must stay STORED on API 30+).
+            # Deflate classes.dex and already-compressed entries at level 9.
+            if item.filename.endswith(".dex"):
+                zi.compress_type = zipfile.ZIP_DEFLATED
+            else:
+                zi.compress_type = item.compress_type
             zi.external_attr = item.external_attr
             zout.writestr(zi, data)
 
