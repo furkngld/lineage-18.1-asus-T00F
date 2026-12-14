@@ -361,6 +361,11 @@
     <!-- Disable 0.5x (360px) low-res TaskSnapshots that violate SGX544MP2 64-byte stride alignment -->
     <item name="config_lowResTaskSnapshotScale" format="float" type="dimen">0.0</item>
 
+    <!-- Cap full-res TaskSnapshot capture too: 0.4x = 288px wide, stride
+         1152B stays 64B-aligned, avoids a full 720x1280 GPU readback in
+         system_server on every app transition. -->
+    <item name="config_highResTaskSnapshotScale" format="float" type="dimen">0.4</item>
+
     <!-- Disable wallpaper zoom-out GPU scaling on 720p SGX544MP2 (avoids zoom lag & WM crash) -->
     <item name="config_wallpaperMaxScale" format="float" type="dimen">1.0</item>
 

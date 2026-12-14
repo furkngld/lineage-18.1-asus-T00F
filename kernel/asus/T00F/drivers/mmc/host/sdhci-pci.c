@@ -231,7 +231,31 @@ static irqreturn_t sdhci_pci_sd_cd(int irq, void *dev_id)
 {
 	struct sdhci_pci_slot *slot = dev_id;
 	struct sdhci_host *host = slot->host;
+	static int sd_cd_last_level = -1;
+	static unsigned long sd_cd_last_jiffies;
+	int level = gpio_get_value(slot->cd_gpio);
+	unsigned long now = jiffies;
 
+	/*
+	 * Debounce the floating/bouncing CD line.
+	 * Always track the physical level (even for edges dropped by
+	 * the time filter) so last_level never desyncs from the GPIO:
+	 * otherwise a bounce 0->1 dropped by the time filter would
+	 * leave last_level=0 while the line rests at 1, and the next
+	 * genuine insertion (level 0) would match last_level and be
+	 * swallowed forever. Only the rescan *scheduling* is rate
+	 * limited to once per 300ms; the rescan itself re-reads the
+	 * settled GPIO level.
+	 */
+	if (level == sd_cd_last_level)
+		return IRQ_HANDLED;
+
+	sd_cd_last_level = level;
+	if (sd_cd_last_jiffies &&
+	    time_before(now, sd_cd_last_jiffies + msecs_to_jiffies(200)))
+		return IRQ_HANDLED;
+
+	sd_cd_last_jiffies = now;
 	sd_power = 1;   //<ASUS_BSP+>
 	mmc_detect_change(host->mmc, msecs_to_jiffies(200));
 	return IRQ_HANDLED;

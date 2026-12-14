@@ -1960,7 +1960,7 @@ static int psb_driver_load(struct drm_device *dev, unsigned long chipset)
 #endif /*CONFIG_MDFLD_DSI_DPU*/
 		INIT_WORK(&dev_priv->te_work, mdfld_te_handler_work);
 
-		te_wq = alloc_workqueue("teworkq", WQ_UNBOUND, 1);
+		te_wq = alloc_workqueue("teworkq", WQ_UNBOUND | WQ_HIGHPRI, 1);
 		if (unlikely(!te_wq)) {
 			pr_err(": unable to create TE workqueue\n");
 			goto out_err;
@@ -1977,7 +1977,7 @@ static int psb_driver_load(struct drm_device *dev, unsigned long chipset)
 
 		INIT_WORK(&dev_priv->vsync_event_work, mdfld_vsync_event_work);
 
-		vsync_wq = alloc_workqueue("vsyncworkq", WQ_UNBOUND, 1);
+		vsync_wq = alloc_workqueue("vsyncworkq", WQ_UNBOUND | WQ_HIGHPRI, 1);
 		if (unlikely(!vsync_wq)) {
 			pr_err(": unable to create Vsync workqueue\n");
 			destroy_workqueue(te_wq);
@@ -3420,6 +3420,11 @@ void psb_flip_abnormal_debug_info(struct drm_device *dev)
 			nanosec_rem / 1000);
 	for (pipe = 0; pipe < PSB_NUM_PIPE; pipe++) {
 		if (pipe == 2)
+			continue;
+		/* Unused pipe (e.g. HDMI pipe1 with ts=0): skip, otherwise
+		 * the debug below prints a bogus "blocked <uptime>s" and
+		 * "vsync te missing <uptime>ms" for a pipe that never ran. */
+		if (!dev_priv->vsync_te_irq_ts[pipe])
 			continue;
 		second = dev_priv->vsync_te_irq_ts[pipe];
 		nanosec_rem = do_div(second, 1000000000);

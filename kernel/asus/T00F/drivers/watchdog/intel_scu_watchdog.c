@@ -354,7 +354,7 @@ static void watchdog_interrupt_tasklet_body(unsigned long data)
 	 * Hold a timeout wakelock so user space watchdogd has a chance
 	 * to run after waking up from s3
 	 */
-	wake_lock_timeout(&watchdog_wake_lock, 5 * HZ);
+	wake_lock_timeout(&watchdog_wake_lock, 2 * HZ);
 }
 
 /* timer interrupt handler */

@@ -35,7 +35,7 @@
 #define POWERSAVE_MAX_FREQ 933000
 #define BIAS_PERF_MIN_FREQ 1333000
 #define NORMAL_MAX_FREQ 1600000
-#define SCREEN_OFF_TARGET_MAX_FREQ 800000
+#define SCREEN_OFF_TARGET_MAX_FREQ 1333000
 #define BOOSTPULSE_PATH "/sys/devices/system/cpu/cpufreq/interactive/boostpulse"
 #define TOUCHBOOSTPULSE_PATH "/sys/devices/system/cpu/cpufreq/interactive/touchboostpulse"
 
@@ -338,7 +338,10 @@ static void power_hint( __attribute__((unused)) struct power_module *module,
 
     case POWER_HINT_LAUNCH: {
         bool launch_on = (data && *(int32_t *)data);
-        int profile = launch_on ? PROFILE_HIGH_PERFORMANCE
+        /* Bias-performance (min 1333MHz) instead of pinning min=max=1600MHz:
+         * avoids 8-sysfs-write profile churn on both LAUNCH edges while
+         * keeping the boostpulse for the actual launch ramp. */
+        int profile = launch_on ? PROFILE_BIAS_PERFORMANCE
                                 : PROFILE_BALANCED;
         pthread_mutex_lock(&profile_lock);
         set_power_profile(profile);

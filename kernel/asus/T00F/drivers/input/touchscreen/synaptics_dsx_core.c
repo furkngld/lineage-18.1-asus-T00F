@@ -108,6 +108,7 @@ static void synaptics_rmi4_sensor_report(struct synaptics_rmi4_data *rmi4_data);
 static int synaptics_rmi4_irq_enable(struct synaptics_rmi4_data *rmi4_data,
 		bool enable);
 static void synaptics_rmi4_sensor_wake(struct synaptics_rmi4_data *rmi4_data);
+static void synaptics_rmi4_sensor_sleep(struct synaptics_rmi4_data *rmi4_data);
 
 #ifdef CONFIG_HAS_EARLYSUSPEND
 static ssize_t synaptics_rmi4_full_pm_cycle_show(struct device *dev,
@@ -170,6 +171,11 @@ static ssize_t synaptics_rmi4_screen_interactive_show(struct device *dev,
 
 static ssize_t synaptics_rmi4_screen_interactive_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count);
+
+static void synaptics_rmi4_set_dtp_state_locked(
+		struct synaptics_rmi4_data *rmi4_data, bool enter_dtp);
+static void synaptics_rmi4_drain_attn(struct synaptics_rmi4_data *rmi4_data,
+		bool nosync);
 #endif
 //<ASUS_DTP->
 
@@ -970,13 +976,43 @@ static ssize_t synaptics_rmi4_dclick_mode_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
 {
 	unsigned int input;
+	bool need_drain = false;
 	struct synaptics_rmi4_data *rmi4_data = dev_get_drvdata(dev);
 
 	if (sscanf(buf, "%u", &input) != 1)
 		return -EINVAL;
 
+	mutex_lock(&rmi4_data->dtp_mutex);
 	rmi4_data->dclick_mode = input;
-	printk("[Synaptics] dclick mode: %d\n", rmi4_data->dclick_mode);
+	if (input == 0 && rmi4_data->suspended) {
+		if (!rmi4_data->screen_off) {
+			/* Display on: exit LPWG to active reporting. */
+			synaptics_rmi4_set_dtp_state_locked(rmi4_data, false);
+			need_drain = !rmi4_data->suspended;
+		} else {
+			/*
+			 * Display off: park in sensor sleep, NOT active
+			 * mode. Exiting to active here would leave the
+			 * touch sensor fully awake behind a dark screen
+			 * until the next screen_interactive write.
+			 * screen_interactive(1) on wake re-wakes it via
+			 * set_dtp_state_locked(false).
+			 */
+			synaptics_rmi4_set_dtp_state_locked(rmi4_data, false);
+			if (!rmi4_data->suspended) {
+				synaptics_rmi4_irq_enable(rmi4_data, false);
+				synaptics_rmi4_sensor_sleep(rmi4_data);
+				rmi4_data->suspended = true;
+			}
+		}
+	}
+	mutex_unlock(&rmi4_data->dtp_mutex);
+
+	if (need_drain)
+		synaptics_rmi4_drain_attn(rmi4_data, false);
+
+	dev_info(rmi4_data->pdev->dev.parent,
+			"[Synaptics] dclick mode: %u\n", input);
 
 	return count;
 }
@@ -984,41 +1020,61 @@ static ssize_t synaptics_rmi4_dclick_mode_store(struct device *dev,
 static void synaptics_rmi4_set_irq_wake(struct synaptics_rmi4_data *rmi4_data,
 		bool enable);
 
-static void synaptics_rmi4_apply_ctrl20_dtp(
+static int synaptics_rmi4_apply_ctrl20_dtp(
 		struct synaptics_rmi4_data *rmi4_data, bool enable_dtp)
 {
 	int retval;
 	struct synaptics_rmi4_f12_ctrl_20 ctrl_20;
 
 	if (!rmi4_data->f12_ctrl20_base_addr)
-		return;
+		return 0;
 
 	retval = synaptics_rmi4_reg_read(rmi4_data,
 			rmi4_data->f12_ctrl20_base_addr,
 			ctrl_20.data,
 			sizeof(ctrl_20.data));
-	if (retval < 0)
-		return;
+	if (retval < 0) {
+		dev_err(rmi4_data->pdev->dev.parent,
+				"%s: ctrl20 read failed (%d), dtp=%d\n",
+				__func__, retval, enable_dtp);
+		return retval;
+	}
 
 	if (enable_dtp) {
 		if (!(ctrl_20.report_flags & 0x02)) {
 			ctrl_20.report_flags |= 0x02;
-			synaptics_rmi4_reg_write(rmi4_data,
+			retval = synaptics_rmi4_reg_write(rmi4_data,
 					rmi4_data->f12_ctrl20_base_addr,
 					ctrl_20.data,
 					sizeof(ctrl_20.data));
 		}
 	} else if (ctrl_20.report_flags & 0x02) {
 		ctrl_20.report_flags &= 0xFD;
-		synaptics_rmi4_reg_write(rmi4_data,
+		retval = synaptics_rmi4_reg_write(rmi4_data,
 				rmi4_data->f12_ctrl20_base_addr,
 				ctrl_20.data,
 				sizeof(ctrl_20.data));
 	}
+
+	if (retval < 0)
+		dev_err(rmi4_data->pdev->dev.parent,
+				"%s: ctrl20 write failed (%d), dtp=%d\n",
+				__func__, retval, enable_dtp);
+	return retval;
 }
 
-/* Drain latched low ATTN after exiting LPWG so falling-edge IRQ cannot stall */
-static void synaptics_rmi4_drain_attn(struct synaptics_rmi4_data *rmi4_data)
+/*
+ * Drain latched low ATTN after exiting LPWG so falling-edge IRQ cannot stall.
+ * @nosync: use disable_irq_nosync (dev_pm .resume, pre-thaw, where the
+ * threaded handler may be frozen and disable_irq() would stall against
+ * it; safe there because the frozen handler cannot run concurrently).
+ * Post-thaw callers (screen_interactive, late_resume) pass false and
+ * get the synchronous disable. Note sensor_report updates MT slot
+ * state without a dedicated lock, so the nosync path must stay limited
+ * to pre-thaw contexts.
+ */
+static void synaptics_rmi4_drain_attn(struct synaptics_rmi4_data *rmi4_data,
+		bool nosync)
 {
 	const struct synaptics_dsx_board_data *bdata =
 			rmi4_data->hw_if->board_data;
@@ -1027,11 +1083,19 @@ static void synaptics_rmi4_drain_attn(struct synaptics_rmi4_data *rmi4_data)
 	if (!rmi4_data->irq_enabled || bdata->irq_gpio < 0)
 		return;
 
-	while (gpio_get_value(bdata->irq_gpio) == 0 && tries++ < 4) {
-		disable_irq(rmi4_data->irq);
+	while (gpio_get_value(bdata->irq_gpio) == 0 && tries++ < 10) {
+		if (nosync)
+			disable_irq_nosync(rmi4_data->irq);
+		else
+			disable_irq(rmi4_data->irq);
 		synaptics_rmi4_sensor_report(rmi4_data);
 		enable_irq(rmi4_data->irq);
+		if (gpio_get_value(bdata->irq_gpio) == 0)
+			msleep(5);
 	}
+	if (gpio_get_value(bdata->irq_gpio) == 0)
+		dev_warn(rmi4_data->pdev->dev.parent,
+				"%s: ATTN stuck low after drain\n", __func__);
 }
 
 static void synaptics_rmi4_set_dtp_state_locked(
@@ -1049,13 +1113,30 @@ static void synaptics_rmi4_set_dtp_state_locked(
 		synaptics_rmi4_free_fingers(rmi4_data);
 		synaptics_rmi4_set_irq_wake(rmi4_data, true);
 	} else {
-		rmi4_data->suspended = false;
-		rmi4_data->pm_dtp_forced = false;
+		int retval;
+
 		if (rmi4_data->sensor_sleep) {
 			synaptics_rmi4_sensor_wake(rmi4_data);
-			synaptics_rmi4_irq_enable(rmi4_data, true);
+			retval = synaptics_rmi4_irq_enable(rmi4_data, true);
+			if (retval < 0)
+				dev_err(rmi4_data->pdev->dev.parent,
+						"%s: irq_enable failed (%d)\n",
+						__func__, retval);
 		}
-		synaptics_rmi4_apply_ctrl20_dtp(rmi4_data, false);
+		retval = synaptics_rmi4_apply_ctrl20_dtp(rmi4_data, false);
+		if (retval < 0) {
+			/*
+			 * LPWG bit still set in firmware: do not pretend we
+			 * exited. Keep suspended=true so the next resume /
+			 * screen_interactive(1) attempt retries the exit.
+			 */
+			dev_err(rmi4_data->pdev->dev.parent,
+					"%s: exit LPWG failed (%d), keep suspended\n",
+					__func__, retval);
+			return;
+		}
+		rmi4_data->suspended = false;
+		rmi4_data->pm_dtp_forced = false;
 		if (was_suspended)
 			synaptics_rmi4_free_fingers(rmi4_data);
 		synaptics_rmi4_set_irq_wake(rmi4_data, false);
@@ -1098,7 +1179,7 @@ static ssize_t synaptics_rmi4_screen_interactive_store(struct device *dev,
 	mutex_unlock(&rmi4_data->dtp_mutex);
 
 	if (need_drain)
-		synaptics_rmi4_drain_attn(rmi4_data);
+		synaptics_rmi4_drain_attn(rmi4_data, false);
 
 	return count;
 }
@@ -3102,6 +3183,10 @@ static int synaptics_rmi4_reinit_device(struct synaptics_rmi4_data *rmi4_data)
 
 	mutex_lock(&(rmi4_data->rmi4_reset_mutex));
 
+	/* Firmware reset (incl. spontaneous) resets the page register:
+	 * invalidate our cached page so the next access re-selects. */
+	rmi4_data->current_page = MASK_8BIT;
+
 	synaptics_rmi4_free_fingers(rmi4_data);
 
 	if (!list_empty(&rmi->support_fn_list)) {
@@ -3988,9 +4073,13 @@ static void synaptics_rmi4_early_suspend(struct early_suspend *h)
 //<ASUS_DTP+>
 #ifdef ASUS_TOUCH_DTP_WAKEUP
 	mutex_lock(&rmi4_data->dtp_mutex);
-	rmi4_data->screen_off = true;
-	rmi4_data->pm_dtp_forced = false;
-
+	/*
+	 * Do not touch screen_off/pm_dtp_forced here: screen_off is owned
+	 * by PowerHAL via the screen_interactive sysfs node. Writing it
+	 * here made pm_dtp_forced = !screen_off in .suspend() always
+	 * false, so an aborted suspend while the display is awake could
+	 * never restore active touch (dropout while screen stays awake).
+	 */
 	if (rmi4_data->dclick_mode == 1) {
 		synaptics_rmi4_set_dtp_state_locked(rmi4_data, true);
 		mutex_unlock(&rmi4_data->dtp_mutex);
@@ -4004,6 +4093,9 @@ static void synaptics_rmi4_early_suspend(struct early_suspend *h)
 //<ASUS_Proc+>
 #ifdef ASUS_TOUCH_PALM_NODE
 	if (touch_palm_at_phone == 1) {
+		/* Sensor stays awake on this path: don't leave suspended=true
+		 * set, or f12_abs_report silently drops every event. */
+		rmi4_data->suspended = false;
 		return;
 	}
 #endif
@@ -4055,8 +4147,8 @@ static void synaptics_rmi4_late_resume(struct early_suspend *h)
 //<ASUS_DTP+>
 #ifdef ASUS_TOUCH_DTP_WAKEUP
 	mutex_lock(&rmi4_data->dtp_mutex);
-	rmi4_data->screen_off = false;
-	rmi4_data->pm_dtp_forced = false;
+	/* screen_off is owned by PowerHAL (screen_interactive node); the
+	 * matching setInteractive(1) write clears it on a genuine wake. */
 	need_drain = rmi4_data->suspended ||
 			rmi4_data->irq_wake_enabled ||
 			rmi4_data->sensor_sleep;
@@ -4065,7 +4157,7 @@ static void synaptics_rmi4_late_resume(struct early_suspend *h)
 		synaptics_rmi4_set_dtp_state_locked(rmi4_data, false);
 		mutex_unlock(&rmi4_data->dtp_mutex);
 		if (need_drain)
-			synaptics_rmi4_drain_attn(rmi4_data);
+			synaptics_rmi4_drain_attn(rmi4_data, false);
 		return;
 	}
 
@@ -4078,7 +4170,12 @@ static void synaptics_rmi4_late_resume(struct early_suspend *h)
 
 //<ASUS_Proc+>
 #ifdef ASUS_TOUCH_PALM_NODE
-	if (touch_palm_at_phone == 1) {
+	/*
+	 * Do not strand a sleeping sensor behind a stuck palm flag:
+	 * if the sensor is asleep, fall through so the wake block below
+	 * runs (it is after the DTP block that cleared suspended=false).
+	 */
+	if (touch_palm_at_phone == 1 && !rmi4_data->sensor_sleep) {
 		return;
 	}
 #endif
@@ -4110,7 +4207,7 @@ static void synaptics_rmi4_late_resume(struct early_suspend *h)
 	mutex_unlock(&exp_data.mutex);
 
 	if (need_drain)
-		synaptics_rmi4_drain_attn(rmi4_data);
+		synaptics_rmi4_drain_attn(rmi4_data, false);
 
 	return;
 }
@@ -4141,10 +4238,9 @@ static int synaptics_rmi4_suspend(struct device *dev)
 		 * deep sleep in a tight loop. If screen_interactive(0) already
 		 * entered LPWG and armed irq_wake, keep the chip untouched.
 		 */
-		if (!(rmi4_data->suspended && rmi4_data->irq_wake_enabled)) {
-			rmi4_data->pm_dtp_forced = !rmi4_data->screen_off;
+		rmi4_data->pm_dtp_forced = !rmi4_data->screen_off;
+		if (!(rmi4_data->suspended && rmi4_data->irq_wake_enabled))
 			synaptics_rmi4_set_dtp_state_locked(rmi4_data, true);
-		}
 		mutex_unlock(&rmi4_data->dtp_mutex);
 		return 0;
 	}
@@ -4210,7 +4306,8 @@ static int synaptics_rmi4_resume(struct device *dev)
 			 */
 			synaptics_rmi4_set_dtp_state_locked(rmi4_data, false);
 			mutex_unlock(&rmi4_data->dtp_mutex);
-			synaptics_rmi4_drain_attn(rmi4_data);
+			/* dev_pm .resume is pre-thaw: nosync drain */
+			synaptics_rmi4_drain_attn(rmi4_data, true);
 			return 0;
 		}
 		/*
@@ -4241,7 +4338,8 @@ static int synaptics_rmi4_resume(struct device *dev)
 	if (wake_needed && rmi4_data->sensor_sleep) {
 		synaptics_rmi4_sensor_wake(rmi4_data);
 		synaptics_rmi4_irq_enable(rmi4_data, true);
-		synaptics_rmi4_drain_attn(rmi4_data);
+		/* dev_pm .resume is pre-thaw: nosync drain */
+		synaptics_rmi4_drain_attn(rmi4_data, true);
 	}
 
 	mutex_lock(&exp_data.mutex);

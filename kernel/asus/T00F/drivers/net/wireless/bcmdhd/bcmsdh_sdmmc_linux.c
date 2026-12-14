@@ -31,6 +31,7 @@
 #include <sdiovar.h>	/* to get msglevel bit values */
 
 #include <linux/sched.h>	/* request_irq() */
+#include <linux/delay.h>	/* msleep() in suspend path */
 
 #include <linux/mmc/core.h>
 #include <linux/mmc/card.h>
@@ -242,8 +243,24 @@ static int bcmsdh_sdmmc_suspend(struct device *pdev)
 		return 0;
 
 	sd_trace(("%s Enter\n", __FUNCTION__));
-	if (dhd_os_check_wakelock(bcmsdh_get_drvdata()))
-		return -EBUSY;
+	if (dhd_os_check_wakelock(bcmsdh_get_drvdata())) {
+		int tries = 0;
+
+		/*
+		 * Give in-flight RX/DPC up to ~200ms to drain instead of
+		 * failing instantly on a transient wakelock. If the driver
+		 * is still active after that, keep the original -EBUSY
+		 * semantics: forcing SDIO suspend under live traffic races
+		 * the bus. The opportunistic-suspend loop retries with
+		 * backoff, by which time the bus is normally idle (WD
+		 * timer releases wl_wdwake ~50ms after last activity).
+		 */
+		while (dhd_os_check_wakelock(bcmsdh_get_drvdata()) &&
+		       tries++ < 20)
+			msleep(10);
+		if (dhd_os_check_wakelock(bcmsdh_get_drvdata()))
+			return -EBUSY;
+	}
 	sdio_flags = sdio_get_host_pm_caps(func);
 
 	if (!(sdio_flags & MMC_PM_KEEP_POWER)) {

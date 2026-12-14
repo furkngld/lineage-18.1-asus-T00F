@@ -5304,7 +5304,7 @@ int lkm_get_polling_time(void)
   /// [AT-PM] : Check SOC range ; 12/10/2013
   if(ug31xx->capData.predictRsoc >= 50)
   {
-    polling_time = 60;
+    polling_time = 300;
   }
   else if(ug31xx->capData.predictRsoc >= 20)
   {

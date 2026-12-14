@@ -3036,6 +3036,14 @@ int mmc_pm_notify(struct notifier_block *notify_block,
 		}
 		host->rescan_disable = 0;
 		spin_unlock_irqrestore(&host->lock, flags);
+		/*
+		 * Skip empty-slot rescan on PM_POST_SUSPEND when no card was
+		 * present and CD still reports empty: avoids mmc1_detect
+		 * waking/polling an empty microSD slot on every suspend/resume.
+		 */
+		if (!host->card && host->ops && host->ops->get_cd &&
+		    host->ops->get_cd(host) == 0)
+			break;
 		mmc_detect_change(host, 0);
 
 	}

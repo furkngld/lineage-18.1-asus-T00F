@@ -93,8 +93,8 @@ bool setNvramPath(void);
 //30Mbit/s = 30*1024*1024 bit/s = 31457280 bit/s = 3932160 byte/s
 //20Mbit/s = 20*1024*1024 bit/s = 20971520 bit/s = 2621440 byte/s
 //1Mbit/s = 1*1024*1024 = 1048576 bit/s = 131072 byte/s
-#define TPUT_THRESHOLD (131072)
-#define TPUT_CHK_INTERVAL_S (1)
+#define TPUT_THRESHOLD (2621440)
+#define TPUT_CHK_INTERVAL_S (2)
 
 #ifdef TPUT_MONITOR_USE_PM_QOS
 //set pm_qos - cpu_dma_latency

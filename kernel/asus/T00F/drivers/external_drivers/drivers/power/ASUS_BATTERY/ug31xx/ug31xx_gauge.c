@@ -2488,6 +2488,23 @@ static void ug31xx_early_suspend(struct early_suspend *e)
 
   batt_info_update_work_func(&ug31_dev->batt_info_update_work.work);
 
+  /* Cancel periodic works AFTER the update above: the update func
+   * re-schedules batt_power_update_work (0 delay, on capacity change)
+   * and itself, so cancelling before the call would be undone by it.
+   * Shell/kbo first (their funcs can schedule power/info work),
+   * then power, then info. i2c_suspend() re-cancels as a backstop. */
+#ifdef FEATRUE_K_BOARD_OFFSET
+  cancel_delayed_work_sync(&ug31_dev->kbo_work);
+  cancel_delayed_work_sync(&ug31_dev->kbo_check_work);
+  cancel_delayed_work_sync(&ug31_dev->auto_kbo_work);
+  cancel_delayed_work_sync(&ug31_dev->auto_kbo_check_work);
+#endif
+  cancel_delayed_work_sync(&ug31_dev->shell_algorithm_work);
+  cancel_delayed_work_sync(&ug31_dev->shell_backup_work);
+  cancel_delayed_work_sync(&ug31_dev->shell_timeout_work);
+  cancel_delayed_work_sync(&ug31_dev->batt_info_update_work);
+  cancel_delayed_work_sync(&ug31_dev->batt_power_update_work);
+
   mutex_lock(&ug31_dev->info_update_lock);
   in_early_suspend = true;
   ug31_module.set_capacity_suspend_mode(_UPI_TRUE_);
@@ -2810,7 +2827,7 @@ static void auto_kbo_work_func(struct work_struct *work)
   {
   	wake_unlock(&ug31_dev->batt_wake_lock);
   }
-  wake_lock_timeout(&ug31_dev->batt_wake_lock, UG31XX_WAKE_LOCK_TIMEOUT*HZ);
+  wake_lock_timeout(&ug31_dev->batt_wake_lock, msecs_to_jiffies(200));
 
   mutex_lock(&ug31_dev->info_update_lock);
   board_offset = ug31_module.get_current_now();
@@ -3399,7 +3416,24 @@ static int ug31xx_i2c_suspend(struct i2c_client *client, pm_message_t mesg)
 	kobj_event_env = UG31XX_KOBJ_ENV_UPDATE_CAPACITY;
 	change_ug31xx_kobj();
   
+	/* Power/shell works run on the system workqueue and are only
+	 * frozen after userspace freeze: left armed they fire inside the
+	 * freeze window, take batt_wake_lock and abort every suspend
+	 * attempt. Cancel them here; resume() re-arms them. Order:
+	 * shell/kbo first (their funcs can schedule power/info work),
+	 * then power, then info. This is a backstop for the cancels in
+	 * the early-suspend handler, which run before the freeze. */
+#ifdef FEATRUE_K_BOARD_OFFSET
+	cancel_delayed_work_sync(&ug31->kbo_work);
+	cancel_delayed_work_sync(&ug31->kbo_check_work);
+	cancel_delayed_work_sync(&ug31->auto_kbo_work);
+	cancel_delayed_work_sync(&ug31->auto_kbo_check_work);
+#endif
+	cancel_delayed_work_sync(&ug31->shell_algorithm_work);
+	cancel_delayed_work_sync(&ug31->shell_backup_work);
+	cancel_delayed_work_sync(&ug31->shell_timeout_work);
 	cancel_delayed_work_sync(&ug31->batt_info_update_work);
+	cancel_delayed_work_sync(&ug31->batt_power_update_work);
 
 	#if !(defined(CONFIG_HAS_EARLYSUSPEND) && defined(UG31XX_EARLY_SUSPEND))
 
@@ -3638,6 +3672,12 @@ static int ug31xx_i2c_resume(struct i2c_client *client)
         #endif  ///< end of UG31XX_USER_SPACE_ALGORITHM
  
 	#endif	///< end of defined(CONFIG_HAS_EARLYSUSPEND) && defined(UG31XX_EARLY_SUSPEND) 
+
+	/* Re-arm periodic power work cancelled in suspend, immediately:
+	 * power_supply_changed() must not wait out the (up to 300s)
+	 * polling interval after resume. The work func re-schedules
+	 * itself at polling_time. */
+	schedule_delayed_work(&ug31->batt_power_update_work, 0*HZ);
 
 	ug31xx_drv_status = UG31XX_DRV_INIT_OK;
 
