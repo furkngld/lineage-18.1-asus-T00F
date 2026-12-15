@@ -1,8 +1,8 @@
 diff --git a/libnativebridge/native_bridge.cc b/libnativebridge/native_bridge.cc
-index b24d14ade2..42c7cfd88e 100644
+index b24d14ade2..e0fa182f41 100644
 --- a/libnativebridge/native_bridge.cc
 +++ b/libnativebridge/native_bridge.cc
-@@ -19,6 +19,7 @@
+@@ -19,14 +19,23 @@
  #include "nativebridge/native_bridge.h"
  
  #include <dlfcn.h>
@@ -10,8 +10,9 @@ index b24d14ade2..42c7cfd88e 100644
  #include <errno.h>
  #include <fcntl.h>
  #include <stdio.h>
-@@ -26,7 +27,14 @@
+ #include <sys/mount.h>
  #include <sys/stat.h>
++#include <sys/syscall.h>
  #include <unistd.h>
  
 +#include <cstdint>
@@ -25,7 +26,7 @@ index b24d14ade2..42c7cfd88e 100644
  
  #include <android-base/macros.h>
  #include <log/log.h>
-@@ -120,6 +128,7 @@ static const NativeBridgeRuntimeCallbacks* runtime_callbacks = nullptr;
+@@ -120,6 +129,7 @@ static const NativeBridgeRuntimeCallbacks* runtime_callbacks = nullptr;
  
  // The app's code cache directory.
  static char* app_code_cache_dir = nullptr;
@@ -33,7 +34,7 @@ index b24d14ade2..42c7cfd88e 100644
  
  // Code cache directory (relative to the application private directory)
  // Ideally we'd like to call into framework to retrieve this name. However that's considered an
-@@ -200,6 +209,1126 @@ static void CloseNativeBridge(bool with_error) {
+@@ -200,6 +210,1130 @@ static void CloseNativeBridge(bool with_error) {
    ReleaseAppCodeCacheDir();
  }
  
@@ -65,6 +66,7 @@ index b24d14ade2..42c7cfd88e 100644
 +static NativeBridgeV2Callbacks g_v2_real;
 +static bool g_v2_real_valid = false;
 +static std::mutex g_v2_ns_mutex;
++static std::recursive_mutex g_v2_load_mutex;
 +static std::vector<std::unique_ptr<V2BridgeNamespace>> g_v2_namespaces;
 +static std::vector<std::string> g_v2_anon_paths;
 +static std::vector<std::string> g_v2_dynamic_dirs;
@@ -514,7 +516,8 @@ index b24d14ade2..42c7cfd88e 100644
 +  if (in_fd < 0) {
 +    return elf_path;
 +  }
-+  std::string tmp_path = dst_path + ".tmp." + std::to_string(getpid());
++  std::string tmp_path = dst_path + ".tmp." + std::to_string(getpid()) + "." +
++                         std::to_string(static_cast<long>(syscall(SYS_gettid)));
 +  int out_fd = TEMP_FAILURE_RETRY(
 +      open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0700));
 +  if (out_fd < 0) {
@@ -720,7 +723,8 @@ index b24d14ade2..42c7cfd88e 100644
 +    return dst_path;
 +  }
 +
-+  std::string tmp_path = dst_path + ".tmp." + std::to_string(getpid());
++  std::string tmp_path = dst_path + ".tmp." + std::to_string(getpid()) + "." +
++                         std::to_string(static_cast<long>(syscall(SYS_gettid)));
 +  int out_fd = TEMP_FAILURE_RETRY(
 +      open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0700));
 +  if (out_fd < 0) {
@@ -1110,6 +1114,7 @@ index b24d14ade2..42c7cfd88e 100644
 +
 +static void* v2_shim_loadLibraryExt(const char* lib_path, int flag,
 +                                    struct native_bridge_namespace_t* ns) {
++  std::lock_guard<std::recursive_mutex> load_lock(g_v2_load_mutex);
 +  g_v2_last_error.clear();
 +  if (!g_v2_real_valid || g_v2_real.loadLibrary == nullptr) {
 +    g_v2_last_error = "Houdini v2 loadLibrary callback missing";
@@ -1160,7 +1165,7 @@ index b24d14ade2..42c7cfd88e 100644
  bool LoadNativeBridge(const char* nb_library_filename,
                        const NativeBridgeRuntimeCallbacks* runtime_cbs) {
    // We expect only one place that calls LoadNativeBridge: Runtime::Init. At that point we are not
-@@ -229,6 +1358,43 @@ bool LoadNativeBridge(const char* nb_library_filename,
+@@ -229,6 +1363,43 @@ bool LoadNativeBridge(const char* nb_library_filename,
          callbacks = reinterpret_cast<NativeBridgeCallbacks*>(dlsym(handle,
                                                                     kNativeBridgeInterfaceSymbol));
          if (callbacks != nullptr) {
@@ -1204,7 +1209,7 @@ index b24d14ade2..42c7cfd88e 100644
            if (isCompatibleWith(NAMESPACE_VERSION)) {
              // Store the handle for later.
              native_bridge_handle = handle;
-@@ -276,9 +1442,11 @@ bool PreInitializeNativeBridge(const char* app_data_dir_in, const char* instruct
+@@ -276,9 +1447,11 @@ bool PreInitializeNativeBridge(const char* app_data_dir_in, const char* instruct
      const size_t len = strlen(app_data_dir_in) + strlen(kCodeCacheDir) + 2;  // '\0' + '/'
      app_code_cache_dir = new char[len];
      snprintf(app_code_cache_dir, len, "%s/%s", app_data_dir_in, kCodeCacheDir);
