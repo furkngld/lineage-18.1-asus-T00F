@@ -54,7 +54,23 @@ index 5d2f18a91..c91a44e20 100644
  $(call dump-words-to-file,$(PRIVATE_OVERLAY_FLAT),$(dir $@)aapt2-flat-overlay-list)
  $(hide) $(AAPT2) link -o $@ \
    $(PRIVATE_AAPT_FLAGS) \
-+  $(if $(filter --static-lib --proto-format --enable-sparse-encoding --no-resource-removal,$(PRIVATE_AAPT_FLAGS)),,--enable-sparse-encoding) \
++  $(if $(filter --static-lib --proto-format --enable-sparse-encoding,$(PRIVATE_AAPT_FLAGS)),,--enable-sparse-encoding) \
    $(if $(PRIVATE_STATIC_LIBRARY_EXTRA_PACKAGES),$$(cat $(PRIVATE_STATIC_LIBRARY_EXTRA_PACKAGES))) \
    $(addprefix --manifest ,$(PRIVATE_ANDROID_MANIFEST)) \
    $(addprefix -I ,$(PRIVATE_AAPT_INCLUDES)) \
+diff --git a/core/dex_preopt_odex_install.mk b/core/dex_preopt_odex_install.mk
+index 9dbddf6..bc19365 100644
+--- a/core/dex_preopt_odex_install.mk
++++ b/core/dex_preopt_odex_install.mk
+@@ -8,6 +8,11 @@ else
+   LOCAL_UNCOMPRESS_DEX :=
+ endif
+ 
++# T00F: always-running apps keep dex stored, so /system compression costs them nothing.
++ifneq (,$(filter SystemUI Settings TrebuchetQuickStep LatinIME Telecom TeleService SettingsProvider TelephonyProvider,$(LOCAL_MODULE)))
++  LOCAL_UNCOMPRESS_DEX := true
++endif
++
+ # We explicitly uncompress APKs of privileged apps, and used by
+ # privileged apps
+ ifneq (true,$(DONT_UNCOMPRESS_PRIV_APPS_DEXS))

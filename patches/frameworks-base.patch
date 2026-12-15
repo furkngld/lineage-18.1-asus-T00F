@@ -1211,3 +1211,32 @@ index d318b1a4732..64d49cfc68b 100644
          ipw.decreaseIndent(); // level 1
          ipw.flush();
      }
+diff --git a/libs/androidfw/LoadedArsc.cpp b/libs/androidfw/LoadedArsc.cpp
+index 70bb441..13c1955 100644
+--- a/libs/androidfw/LoadedArsc.cpp
++++ b/libs/androidfw/LoadedArsc.cpp
+@@ -369,10 +369,20 @@ uint32_t LoadedPackage::FindEntryByName(const std::u16string& type_name,
+   for (auto iter = type_spec->types; iter != iter_end; ++iter) {
+     const ResTable_type* type = *iter;
+     size_t entry_count = dtohl(type->entryCount);
+-    for (size_t entry_idx = 0; entry_idx < entry_count; entry_idx++) {
+-      const uint32_t* entry_offsets = reinterpret_cast<const uint32_t*>(
+-          reinterpret_cast<const uint8_t*>(type) + dtohs(type->header.headerSize));
+-      const uint32_t offset = dtohl(entry_offsets[entry_idx]);
++    const bool is_sparse = (type->flags & ResTable_type::FLAG_SPARSE) != 0;
++    const uint8_t* index_start =
++        reinterpret_cast<const uint8_t*>(type) + dtohs(type->header.headerSize);
++    for (size_t i = 0; i < entry_count; i++) {
++      size_t entry_idx = i;
++      uint32_t offset;
++      if (is_sparse) {
++        // Sparse tables store (entry id, offset / 4) pairs for present entries only.
++        const auto* sparse = reinterpret_cast<const ResTable_sparseTypeEntry*>(index_start) + i;
++        entry_idx = dtohs(sparse->idx);
++        offset = uint32_t{dtohs(sparse->offset)} * 4u;
++      } else {
++        offset = dtohl(reinterpret_cast<const uint32_t*>(index_start)[i]);
++      }
+       if (offset != ResTable_type::NO_ENTRY) {
+         const ResTable_entry* entry = reinterpret_cast<const ResTable_entry*>(
+             reinterpret_cast<const uint8_t*>(type) + dtohl(type->entriesStart) + offset);

@@ -22,14 +22,13 @@ diff --git a/java/aar.go b/java/aar.go
 index c6f6e776..a3d49b12 100644
 --- a/java/aar.go
 +++ b/java/aar.go
-@@ -267,6 +267,11 @@ func (a *aapt) buildActions(ctx android.ModuleContext, sdkContext sdkContext, ex
+@@ -267,6 +267,10 @@ func (a *aapt) buildActions(ctx android.ModuleContext, sdkContext sdkContext, ex
  	linkFlags = append(linkFlags, extraLinkFlags...)
  	if a.isLibrary {
  		linkFlags = append(linkFlags, "--static-lib")
 +	} else if !android.InList("--proto-format", linkFlags) &&
 +		!android.InList("--static-lib", linkFlags) &&
-+		!android.InList("--enable-sparse-encoding", linkFlags) &&
-+		!android.InList("--no-resource-removal", linkFlags) {
++		!android.InList("--enable-sparse-encoding", linkFlags) {
 +		linkFlags = append(linkFlags, "--enable-sparse-encoding")
  	}
  
@@ -93,3 +92,19 @@ index 24fa9e21..8b64c12a 100644
  	}
  
  	// Store uncompressed (and do not strip) dex files from boot class path jars.
+diff --git a/java/app.go b/java/app.go
+index f5eec2e..d68e983 100755
+--- a/java/app.go
++++ b/java/app.go
+@@ -486,6 +486,11 @@ func (a *AndroidApp) shouldUncompressDex(ctx android.ModuleContext) bool {
+ 		return true
+ 	}
+ 
++	// T00F: always-running apps keep dex stored, so /system compression costs them nothing.
++	if inList(ctx.ModuleName(), []string{"SystemUI", "Settings", "TrebuchetQuickStep", "LatinIME", "Telecom", "TeleService", "SettingsProvider", "TelephonyProvider"}) {
++		return true
++	}
++
+ 	// Uncompress dex in APKs of privileged apps (even for unbundled builds, they may
+ 	// be preinstalled as prebuilts).
+ 	if ctx.Config().UncompressPrivAppDex() && a.Privileged() {
