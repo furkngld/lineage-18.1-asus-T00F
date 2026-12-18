@@ -1,23 +1,29 @@
 diff --git a/libc/bionic/pthread_internal.cpp b/libc/bionic/pthread_internal.cpp
-index e0911581b..a46681110 100644
+index e091158..3f1bf8a 100644
 --- a/libc/bionic/pthread_internal.cpp
 +++ b/libc/bionic/pthread_internal.cpp
-@@ -110,7 +110,12 @@ pthread_internal_t* __pthread_internal_find(pthread_t thread_id, const char* cal
+@@ -110,7 +110,18 @@ pthread_internal_t* __pthread_internal_find(pthread_t thread_id, const char* cal
        // TODO: try getting rid of this when Treble lets us keep vendor blobs on an old API level.
        async_safe_format_log(ANDROID_LOG_WARN, "libc", "invalid pthread_t (0) passed to %s", caller);
      } else {
 -      async_safe_fatal("invalid pthread_t %p passed to %s", thread, caller);
 +      // Native bridge (Houdini) ARM threads can invoke host pthread_* APIs
 +      // with foreign pthread_t handles not registered in g_thread_list.
-+      // Log and return nullptr so callers cleanly report ESRCH instead of
-+      // aborting API >= 26 apps with SIGABRT.
-+      async_safe_format_log(ANDROID_LOG_WARN, "libc", "invalid pthread_t %p passed to %s", thread,
-+                            caller);
++      // Return nullptr so callers cleanly report ESRCH instead of aborting
++      // API >= 26 apps with SIGABRT. Houdini guests hit this during normal
++      // startup, so only log the first few occurrences instead of flooding
++      // logd on every call.
++      static unsigned int foreign_thread_logs = 0;
++      unsigned int count = __atomic_fetch_add(&foreign_thread_logs, 1u, __ATOMIC_RELAXED);
++      if (count < 8) {
++        async_safe_format_log(ANDROID_LOG_WARN, "libc", "invalid pthread_t %p passed to %s",
++                              thread, caller);
++      }
      }
    }
    return nullptr;
 diff --git a/libc/bionic/pthread_internal.h b/libc/bionic/pthread_internal.h
-index 1f055f59e..67019cf2a 100644
+index 1f055f5..67019cf 100644
 --- a/libc/bionic/pthread_internal.h
 +++ b/libc/bionic/pthread_internal.h
 @@ -194,8 +194,14 @@ static inline __always_inline pthread_internal_t* __get_thread() {
@@ -37,14 +43,16 @@ index 1f055f59e..67019cf2a 100644
  
  static inline __always_inline TlsDtv* __get_tcb_dtv(bionic_tcb* tcb) {
 diff --git a/libc/bionic/pthread_key.cpp b/libc/bionic/pthread_key.cpp
-index 53f0f1179..cd21b64be 100644
+index 53f0f11..2ebe2d5 100644
 --- a/libc/bionic/pthread_key.cpp
 +++ b/libc/bionic/pthread_key.cpp
-@@ -29,11 +29,27 @@
+@@ -29,11 +29,80 @@
  #include <errno.h>
  #include <pthread.h>
  #include <stdatomic.h>
 +#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <unistd.h>
  
  #include "private/bionic_defs.h"
  #include "private/bionic_tls.h"
@@ -52,15 +60,66 @@ index 53f0f1179..cd21b64be 100644
  
 +static bionic_tls g_emergency_fallback_tls;
 +
-+// Legacy native-bridge translators (e.g. Houdini 6.1.2) spawn internal worker
-+// threads via raw clone() with a Marshmallow-era TCB where TLS_SLOT_BIONIC_TLS
-+// is NULL. Lazily map a per-thread bionic_tls so pthread_setspecific() and
-+// other bionic_tls users do not dereference NULL on those threads.
++// Legacy native-bridge translators (e.g. Houdini 6.1.2) spawn worker threads
++// via raw clone() with a Marshmallow-era TCB where TLS_SLOT_BIONIC_TLS is
++// NULL. Lazily map a per-thread bionic_tls so pthread_setspecific() and other
++// bionic_tls users do not dereference NULL on those threads.
++//
++// Those threads bypass bionic's pthread exit path, so track the mappings by
++// tid and reclaim already-dead threads' bionic_tls the next time another
++// foreign thread needs its TLS (tgkill(pid, tid, 0) == ESRCH) instead of
++// leaking a mapping for every created/destroyed translator thread.
++struct FallbackTlsRecord {
++  pid_t tid;
++  bionic_tls* tls;
++};
++static constexpr size_t kMaxFallbackTlsRecords = 512;
++static FallbackTlsRecord g_fallback_tls_records[kMaxFallbackTlsRecords];
++static volatile int g_fallback_tls_lock = 0;
++
++static inline void fallback_tls_lock() {
++  while (__atomic_exchange_n(&g_fallback_tls_lock, 1, __ATOMIC_ACQUIRE) != 0) {
++  }
++}
++
++static inline void fallback_tls_unlock() {
++  __atomic_store_n(&g_fallback_tls_lock, 0, __ATOMIC_RELEASE);
++}
++
 +__LIBC_HIDDEN__ bionic_tls* __bionic_alloc_fallback_tls() {
++  const pid_t pid = getpid();
++  const pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
++
++  fallback_tls_lock();
++  for (size_t i = 0; i < kMaxFallbackTlsRecords; ++i) {
++    const pid_t rec_tid = g_fallback_tls_records[i].tid;
++    if (rec_tid == 0 || rec_tid == tid) {
++      continue;
++    }
++    if (syscall(SYS_tgkill, pid, rec_tid, 0) == -1 && errno == ESRCH) {
++      bionic_tls* dead_tls = g_fallback_tls_records[i].tls;
++      g_fallback_tls_records[i].tid = 0;
++      g_fallback_tls_records[i].tls = nullptr;
++      munmap(dead_tls, sizeof(bionic_tls));
++    }
++  }
++  fallback_tls_unlock();
++
 +  void* mem = mmap(nullptr, sizeof(bionic_tls), PROT_READ | PROT_WRITE,
 +                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 +  bionic_tls* tls = (mem != MAP_FAILED) ? static_cast<bionic_tls*>(mem)
 +                                        : &g_emergency_fallback_tls;
++  if (tls != &g_emergency_fallback_tls) {
++    fallback_tls_lock();
++    for (size_t i = 0; i < kMaxFallbackTlsRecords; ++i) {
++      if (g_fallback_tls_records[i].tid == 0) {
++        g_fallback_tls_records[i].tid = tid;
++        g_fallback_tls_records[i].tls = tls;
++        break;
++      }
++    }
++    fallback_tls_unlock();
++  }
 +  __get_tls()[TLS_SLOT_BIONIC_TLS] = tls;
 +  return tls;
 +}
@@ -69,7 +128,7 @@ index 53f0f1179..cd21b64be 100644
  
  #define SEQ_KEY_IN_USE_BIT     0
 diff --git a/libm/Android.bp b/libm/Android.bp
-index 1c4fe551a..a489f94cc 100644
+index 1c4fe55..a489f94 100644
 --- a/libm/Android.bp
 +++ b/libm/Android.bp
 @@ -325,16 +325,8 @@ cc_library {
@@ -201,7 +260,7 @@ index 1c4fe551a..a489f94cc 100644
          },
      },
 diff --git a/linker/linker.cpp b/linker/linker.cpp
-index c87118b9f..bd110db73 100644
+index c87118b..bd110db 100644
 --- a/linker/linker.cpp
 +++ b/linker/linker.cpp
 @@ -669,21 +669,10 @@ void parse_LD_SHIM_LIBS(const char* path) {
@@ -265,7 +324,7 @@ index c87118b9f..bd110db73 100644
                       "bionic/+/master/android-changes-for-ndk-developers.md#Text-Relocations-"
                       "Enforced-for-API-level-23)", get_realpath());
 diff --git a/linker/linker_phdr.cpp b/linker/linker_phdr.cpp
-index 9b7a461cd..b7bd66ac7 100644
+index 9b7a461..b7bd66a 100644
 --- a/linker/linker_phdr.cpp
 +++ b/linker/linker_phdr.cpp
 @@ -591,6 +591,17 @@ bool ElfReader::ReserveAddressSpace(address_space_params* address_space) {
