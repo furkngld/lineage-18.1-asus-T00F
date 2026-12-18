@@ -1125,3 +1125,31 @@ index 13df3bcbc..4e35c1fcb 100644
      using BaseType2_0::mModule;
  };
  
+diff --git a/gnss/1.0/default/Gnss.cpp b/gnss/1.0/default/Gnss.cpp
+index 7d1cacf..f12c83b 100644
+--- a/gnss/1.0/default/Gnss.cpp
++++ b/gnss/1.0/default/Gnss.cpp
+@@ -259,9 +259,21 @@ void Gnss::nmeaCb(GpsUtcTime timestamp, const char* nmea, int length) {
+         ALOGE("%s: GNSS Callback Interface configured incorrectly", __func__);
+         return;
+     }
++    if (nmea == nullptr || length < 0) {
++        ALOGE("%s: Invalid NMEA callback data (length=%d)", __func__, length);
++        return;
++    }
+ 
+-    android::hardware::hidl_string nmeaString;
+-    nmeaString.setToExternal(nmea, length);
++    // The legacy Broadcom GPS HAL passes the NMEA sentence straight from its
++    // IPC buffer without guaranteeing nmea[length] == '\0' (and some builds
++    // include the terminator in length). hidl_string::setToExternal() enforces
++    // that NUL via CHECK() and would abort system_server, so follow C-string
++    // semantics and keep an owned, NUL-terminated copy of the sentence instead.
++    size_t nmeaLength = 0;
++    while (nmeaLength < static_cast<size_t>(length) && nmea[nmeaLength] != '\0') {
++        nmeaLength++;
++    }
++    android::hardware::hidl_string nmeaString(nmea, nmeaLength);
+     auto ret = sGnssCbIface->gnssNmeaCb(timestamp, nmeaString);
+     if (!ret.isOk()) {
+         ALOGE("%s: Unable to invoke callback", __func__);

@@ -8,5 +8,5 @@ on post-fs-data
 service gpsd /system/bin/gpsd -c /system/etc/gpsconfig_NoHULA.xml
     class main
     user gps
-    group system inet radio net_admin bluetooth
+    group gps system inet radio net_admin bluetooth
     seclabel u:r:gpsd:s0
