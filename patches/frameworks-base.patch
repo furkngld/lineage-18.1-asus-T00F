@@ -397,7 +397,7 @@ index 9e3fcc401ff..29a987bbe24 100644
      }
  }
 diff --git a/services/core/java/com/android/server/NetworkTimeUpdateService.java b/services/core/java/com/android/server/NetworkTimeUpdateService.java
-index c34dd984f86..e139925725e 100644
+index c34dd98..69a41dd 100644
 --- a/services/core/java/com/android/server/NetworkTimeUpdateService.java
 +++ b/services/core/java/com/android/server/NetworkTimeUpdateService.java
 @@ -26,10 +26,16 @@ import android.content.Context;
@@ -441,13 +441,23 @@ index c34dd984f86..e139925725e 100644
  
  /**
   * Monitors the network time. If looking up the network time fails for some reason, it tries a few
-@@ -63,6 +83,22 @@ public class NetworkTimeUpdateService extends Binder {
+@@ -63,6 +83,32 @@ public class NetworkTimeUpdateService extends Binder {
      private static final int EVENT_AUTO_TIME_ENABLED = 1;
      private static final int EVENT_POLL_NETWORK_TIME = 2;
      private static final int EVENT_NETWORK_CHANGED = 3;
 +    private static final int EVENT_AUTO_TIME_ZONE_ENABLED = 4;
 +    private static final int EVENT_LOCATION_CHANGED = 5;
 +    private static final int EVENT_RETRY_TIME_ZONE = 6;
++    private static final int EVENT_GPS_TIME_REQUEST = 7;
++    private static final int EVENT_GPS_TIME_STOP = 8;
++    private static final int EVENT_GPS_TIME_TIMEOUT = 9;
++
++    // GPS/GNSS UTC fallback when NTP is unavailable (e.g. first boot setup without network).
++    private static final long GPS_TIME_REQUEST_TIMEOUT_MS = 120_000L;
++    private static final long GPS_TIME_SUGGEST_COOLDOWN_MS = 6L * 60L * 60L * 1000L;
++    private static final long GPS_TIME_MAX_LOCATION_AGE_MS = 60_000L;
++    private static final long GPS_TIME_MIN_VALID_UTC_MS = 1_577_836_800_000L; // 2020-01-01
++    private static final long GPS_TIME_MAX_VALID_UTC_MS = 4_102_444_800_000L; // 2100-01-01
 +
 +    private static final long TIME_ZONE_POLL_INTERVAL_MS = 6L * 60L * 60L * 1000L;
 +    private static final long TIME_ZONE_RETRY_DELAY_MS = 15_000L;
@@ -464,7 +474,7 @@ index c34dd984f86..e139925725e 100644
  
      private static final String ACTION_POLL =
              "com.android.server.NetworkTimeUpdateService.action.POLL";
-@@ -82,7 +118,15 @@ public class NetworkTimeUpdateService extends Binder {
+@@ -82,7 +128,20 @@ public class NetworkTimeUpdateService extends Binder {
      // NTP lookup is done on this thread and handler
      private Handler mHandler;
      private AutoTimeSettingObserver mAutoTimeSettingObserver;
@@ -477,10 +487,15 @@ index c34dd984f86..e139925725e 100644
 +    private volatile long mLastNetworkTimeZoneFetchElapsedMs = -1L;
 +    private int mTimeZoneRetryCounter;
 +    private Location mLastLocation;
++
++    private GpsTimeLocationListener mGpsTimeLocationListener;
++    private volatile boolean mGpsTimeRequestActive;
++    private volatile long mLastGpsTimeSuggestedElapsedMs = -1L;
++    private volatile long mLastGpsTimeSuggestedUtcMs = -1L;
  
      // Normal polling frequency
      private final long mPollingIntervalMs;
-@@ -129,6 +173,30 @@ public class NetworkTimeUpdateService extends Binder {
+@@ -129,6 +188,154 @@ public class NetworkTimeUpdateService extends Binder {
          mAutoTimeSettingObserver = new AutoTimeSettingObserver(mContext, mHandler,
                  EVENT_AUTO_TIME_ENABLED);
          mAutoTimeSettingObserver.observe();
@@ -490,6 +505,130 @@ index c34dd984f86..e139925725e 100644
 +        mAutoTimeZoneSettingObserver.observe();
 +
 +        registerPassiveLocationListener();
++        registerScreenStateReceiver();
++        mHandler.obtainMessage(EVENT_GPS_TIME_REQUEST).sendToTarget();
++    }
++
++    private void registerScreenStateReceiver() {
++        IntentFilter filter = new IntentFilter();
++        filter.addAction(Intent.ACTION_SCREEN_ON);
++        filter.addAction(Intent.ACTION_SCREEN_OFF);
++        mContext.registerReceiver(new BroadcastReceiver() {
++            @Override
++            public void onReceive(Context context, Intent intent) {
++                if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) {
++                    mHandler.obtainMessage(EVENT_GPS_TIME_REQUEST).sendToTarget();
++                } else if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
++                    mHandler.obtainMessage(EVENT_GPS_TIME_STOP).sendToTarget();
++                }
++            }
++        }, filter);
++    }
++
++    private boolean isAutomaticTimeEnabled() {
++        ContentResolver resolver = mContext.getContentResolver();
++        return Settings.Global.getInt(resolver, Settings.Global.AUTO_TIME, 1) != 0;
++    }
++
++    private void maybeRequestGpsTime() {
++        if (!isAutomaticTimeEnabled()) {
++            stopGpsTimeRequest();
++            return;
++        }
++        NtpTrustedTime.TimeResult cachedNtpResult = mTime.getCachedTimeResult();
++        if (mDefaultNetwork != null && cachedNtpResult != null
++                && cachedNtpResult.getAgeMillis() < mPollingIntervalMs) {
++            stopGpsTimeRequest();
++            return;
++        }
++        long nowElapsedMs = SystemClock.elapsedRealtime();
++        if (mLastGpsTimeSuggestedElapsedMs >= 0
++                && nowElapsedMs - mLastGpsTimeSuggestedElapsedMs
++                        < GPS_TIME_SUGGEST_COOLDOWN_MS) {
++            return;
++        }
++        if (mGpsTimeRequestActive) {
++            return;
++        }
++        LocationManager lm = mContext.getSystemService(LocationManager.class);
++        if (lm == null) {
++            return;
++        }
++        try {
++            if (mGpsTimeLocationListener == null) {
++                mGpsTimeLocationListener = new GpsTimeLocationListener();
++            }
++            mGpsTimeRequestActive = true;
++            mHandler.removeMessages(EVENT_GPS_TIME_TIMEOUT);
++            mHandler.sendEmptyMessageDelayed(
++                    EVENT_GPS_TIME_TIMEOUT, GPS_TIME_REQUEST_TIMEOUT_MS);
++            lm.requestLocationUpdates(
++                    LocationManager.GPS_PROVIDER,
++                    1_000L,
++                    0f,
++                    mGpsTimeLocationListener,
++                    mHandler.getLooper());
++            Log.i(TAG, "Requesting GPS UTC time (no fresh network time)");
++        } catch (Exception e) {
++            mGpsTimeRequestActive = false;
++            mHandler.removeMessages(EVENT_GPS_TIME_TIMEOUT);
++            Log.w(TAG, "Unable to request GPS time", e);
++        }
++    }
++
++    private void stopGpsTimeRequest() {
++        mHandler.removeMessages(EVENT_GPS_TIME_TIMEOUT);
++        if (!mGpsTimeRequestActive) {
++            return;
++        }
++        mGpsTimeRequestActive = false;
++        if (mGpsTimeLocationListener != null) {
++            try {
++                LocationManager lm = mContext.getSystemService(LocationManager.class);
++                if (lm != null) {
++                    lm.removeUpdates(mGpsTimeLocationListener);
++                }
++            } catch (Exception e) {
++                Log.w(TAG, "Unable to stop GPS time request", e);
++            }
++        }
++    }
++
++    private void onGpsLocationForTime(Location location) {
++        if (location == null) {
++            return;
++        }
++        if (!isAutomaticTimeEnabled()) {
++            stopGpsTimeRequest();
++            return;
++        }
++        long utcTimeMillis = location.getTime();
++        if (utcTimeMillis < GPS_TIME_MIN_VALID_UTC_MS
++                || utcTimeMillis > GPS_TIME_MAX_VALID_UTC_MS) {
++            if (DBG) Log.d(TAG, "Ignoring invalid GPS UTC time: " + utcTimeMillis);
++            return;
++        }
++        long nowElapsedMs = SystemClock.elapsedRealtime();
++        long locationElapsedMs = location.getElapsedRealtimeNanos() / 1_000_000L;
++        if (locationElapsedMs <= 0 || locationElapsedMs > nowElapsedMs) {
++            locationElapsedMs = nowElapsedMs;
++        } else if (nowElapsedMs - locationElapsedMs > GPS_TIME_MAX_LOCATION_AGE_MS) {
++            if (DBG) Log.d(TAG, "Ignoring stale GPS location for time");
++            return;
++        }
++        TimestampedValue<Long> timeSignal =
++                new TimestampedValue<>(locationElapsedMs, utcTimeMillis);
++        NetworkTimeSuggestion timeSuggestion = new NetworkTimeSuggestion(timeSignal);
++        timeSuggestion.addDebugInfo("Origin: GpsLocation. provider="
++                + location.getProvider() + ", accuracyM=" + location.getAccuracy()
++                + ", ageMs=" + (nowElapsedMs - locationElapsedMs));
++        mTimeDetector.suggestNetworkTime(timeSuggestion);
++        mLastGpsTimeSuggestedElapsedMs = nowElapsedMs;
++        mLastGpsTimeSuggestedUtcMs = utcTimeMillis;
++        Log.i(TAG, "Suggested GPS UTC time: " + utcTimeMillis
++                + " (elapsedMs=" + locationElapsedMs
++                + ", ageMs=" + (nowElapsedMs - locationElapsedMs) + ")");
++        stopGpsTimeRequest();
 +    }
 +
 +    private void registerPassiveLocationListener() {
@@ -511,10 +650,20 @@ index c34dd984f86..e139925725e 100644
      }
  
      private void registerForAlarms() {
-@@ -182,6 +250,268 @@ public class NetworkTimeUpdateService extends Binder {
+@@ -171,6 +378,7 @@ public class NetworkTimeUpdateService extends Binder {
+             NetworkTimeSuggestion timeSuggestion = new NetworkTimeSuggestion(timeSignal);
+             timeSuggestion.addDebugInfo("Origin: NetworkTimeUpdateService. event=" + event);
+             mTimeDetector.suggestNetworkTime(timeSuggestion);
++            stopGpsTimeRequest();
+         } else {
+             // No fresh fix; schedule retry
+             mTryAgainCounter++;
+@@ -181,6 +389,269 @@ public class NetworkTimeUpdateService extends Binder {
+                 mTryAgainCounter = 0;
                  resetAlarm(mPollingIntervalMs);
              }
-         }
++            maybeRequestGpsTime();
++        }
 +
 +        if (event == EVENT_NETWORK_CHANGED || event == EVENT_POLL_NETWORK_TIME) {
 +            onPollNetworkTimeZoneUnderWakeLock(event);
@@ -776,11 +925,17 @@ index c34dd984f86..e139925725e 100644
 +            if (conn != null) {
 +                conn.disconnect();
 +            }
-+        }
+         }
      }
  
-     /**
-@@ -211,22 +541,52 @@ public class NetworkTimeUpdateService extends Binder {
+@@ -207,26 +678,88 @@ public class NetworkTimeUpdateService extends Binder {
+         public void handleMessage(Message msg) {
+             switch (msg.what) {
+                 case EVENT_AUTO_TIME_ENABLED:
++                    onPollNetworkTime(msg.what);
++                    maybeRequestGpsTime();
++                    break;
+                 case EVENT_POLL_NETWORK_TIME:
                  case EVENT_NETWORK_CHANGED:
                      onPollNetworkTime(msg.what);
                      break;
@@ -790,6 +945,16 @@ index c34dd984f86..e139925725e 100644
 +                    break;
 +                case EVENT_LOCATION_CHANGED:
 +                    onLocationChangedForTimeZone((Location) msg.obj);
++                    break;
++                case EVENT_GPS_TIME_REQUEST:
++                    maybeRequestGpsTime();
++                    break;
++                case EVENT_GPS_TIME_STOP:
++                    stopGpsTimeRequest();
++                    break;
++                case EVENT_GPS_TIME_TIMEOUT:
++                    Log.i(TAG, "GPS time request timed out");
++                    stopGpsTimeRequest();
 +                    break;
              }
          }
@@ -813,6 +978,24 @@ index c34dd984f86..e139925725e 100644
 +        public void onProviderDisabled(String provider) {}
 +    }
 +
++    private class GpsTimeLocationListener implements LocationListener {
++        @Override
++        public void onLocationChanged(Location location) {
++            onGpsLocationForTime(location);
++        }
++
++        @Override
++        public void onStatusChanged(String provider, int status, Bundle extras) {}
++
++        @Override
++        public void onProviderEnabled(String provider) {}
++
++        @Override
++        public void onProviderDisabled(String provider) {
++            mHandler.obtainMessage(EVENT_GPS_TIME_STOP).sendToTarget();
++        }
++    }
++
      private class NetworkTimeUpdateCallback extends NetworkCallback {
          @Override
          public void onAvailable(Network network) {
@@ -830,11 +1013,12 @@ index c34dd984f86..e139925725e 100644
 +            if (network.equals(mDefaultNetwork)) {
 +                mDefaultNetwork = null;
 +                mHandler.removeMessages(EVENT_RETRY_TIME_ZONE);
++                maybeRequestGpsTime();
 +            }
          }
      }
  
-@@ -269,6 +629,34 @@ public class NetworkTimeUpdateService extends Binder {
+@@ -269,6 +802,34 @@ public class NetworkTimeUpdateService extends Binder {
          }
      }
  
@@ -869,13 +1053,16 @@ index c34dd984f86..e139925725e 100644
      @Override
      protected void dump(FileDescriptor fd, PrintWriter pw, String[] args) {
          if (!DumpUtils.checkDumpPermission(mContext, TAG, pw)) return;
-@@ -283,6 +671,9 @@ public class NetworkTimeUpdateService extends Binder {
+@@ -283,6 +844,12 @@ public class NetworkTimeUpdateService extends Binder {
          if (ntpResult != null) {
              pw.println("NTP result age: " + ntpResult.getAgeMillis());
          }
 +        pw.println("Last network/location time zone: " + mLastNetworkTimeZoneId
 +                + " (source=" + mLastNetworkTimeZoneSource
 +                + ", elapsedMs=" + mLastNetworkTimeZoneFetchElapsedMs + ")");
++        pw.println("Last GPS time suggestion: utcMillis=" + mLastGpsTimeSuggestedUtcMs
++                + ", elapsedMs=" + mLastGpsTimeSuggestedElapsedMs
++                + ", requestActive=" + mGpsTimeRequestActive);
          pw.println();
      }
  }

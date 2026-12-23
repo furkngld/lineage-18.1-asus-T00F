@@ -210,8 +210,8 @@ static int bh_is_optional(struct squashfs_read_request *req, int idx)
 	int start_idx, end_idx;
 	struct squashfs_sb_info *msblk = req->sb->s_fs_info;
 
-	start_idx = (idx * msblk->devblksize - req->offset) / PAGE_SIZE;
-	end_idx = ((idx + 1) * msblk->devblksize - req->offset + 1) / PAGE_SIZE;
+	start_idx = (idx * (long)msblk->devblksize - req->offset) / (long)PAGE_SIZE;
+	end_idx = ((idx + 1) * (long)msblk->devblksize - req->offset + 1) / (long)PAGE_SIZE;
 	if (start_idx >= req->output->pages)
 		return 1;
 	if (start_idx < 0)
@@ -235,7 +235,7 @@ static int actor_getblks(struct squashfs_read_request *req, u64 block)
 		 * contains NULL pages. There's no need to read the buffers
 		 * associated with these pages.
 		 */
-		if (!req->compressed && bh_is_optional(req, i)) {
+		if (req->data_processing == SQUASHFS_COPY && bh_is_optional(req, i)) {
 			req->bh[i] = NULL;
 			continue;
 		}

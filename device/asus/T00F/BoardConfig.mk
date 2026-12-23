@@ -213,10 +213,14 @@ BOARD_CACHEIMAGE_FILE_SYSTEM_TYPE := ext4
 BOARD_USERDATAIMAGE_PARTITION_SIZE := 5277466624 ##5277483008 - 16384 // 5033MB
 BOARD_CACHEIMAGE_PARTITION_SIZE := 519045120 # // 495MB
 BOARD_SYSTEMIMAGE_PARTITION_SIZE := 1320157184 # // 1259MB
-BOARD_SYSTEMIMAGE_FILE_SYSTEM_TYPE := ext4
-# /system has ~4.1k files; tightening inode count from ~80k default to 12288
-# reclaims +16.7 MiB of unused ext4 inode table space with >2.5x headroom.
-BOARD_SYSTEMIMAGE_EXTFS_INODE_COUNT := 12288
+# Ship /system as a read-only LZ4 squashfs: the tree is larger than the 1259 MB
+# partition when ext4, and 3.10.107 has CONFIG_SQUASHFS_LZ4=y (with the
+# squashfs metadata NULL-deref fix in fs/squashfs/block.c). fstab.redhookbay
+# mounts /system as squashfs to match.
+BOARD_SYSTEMIMAGE_FILE_SYSTEM_TYPE := squashfs
+BOARD_SYSTEMIMAGE_SQUASHFS_COMPRESSOR := lz4
+BOARD_SYSTEMIMAGE_SQUASHFS_COMPRESSOR_OPT := -Xhc
+BOARD_SYSTEMIMAGE_SQUASHFS_BLOCK_SIZE := 131072
 BOARD_FLASH_BLOCK_SIZE := 131072
 
 # PowerHAL
